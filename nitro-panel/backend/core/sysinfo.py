@@ -5,12 +5,13 @@ import os
 import platform
 import re
 import socket
+import threading
 import time
 
 import psutil
 
 from . import winapi
-from .util import IS_WINDOWS, cache, log, os_label, powershell_json, as_list
+from .util import IS_WINDOWS, as_list, cache, os_label, powershell_json
 
 MEMORY_TYPES = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 30: "LPDDR4", 34: "DDR5", 35: "LPDDR5"}
 
@@ -107,9 +108,35 @@ def _hardware_fallback() -> dict:
     }
 
 
+_hw_lock = threading.Lock()
+_hw_loading = False
+
+
+def hardware_cached() -> dict | None:
+    """Non-blocking: the hardware inventory if it has been collected, else None (and start collecting)."""
+    global _hw_loading
+    hit = cache._data.get("hardware")
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    with _hw_lock:
+        if _hw_loading:
+            return hit[1] if hit else None
+        _hw_loading = True
+
+    def _bg():
+        global _hw_loading
+        try:
+            hardware()
+        finally:
+            _hw_loading = False
+
+    threading.Thread(target=_bg, name="hw-inventory", daemon=True).start()
+    return hit[1] if hit else None
+
+
 def disk_media_map() -> dict[str, dict]:
-    """Map drive letter ('C') -> {media: SSD/HDD/Unspecified, bus, model}."""
-    hw = hardware()
+    """Map drive letter ('C') -> {media: SSD/HDD/Unspecified, bus, model}. Non-blocking."""
+    hw = hardware_cached() or {}
     disks = {}
     for d in hw.get("disks", []):
         try:
@@ -136,7 +163,7 @@ def gpu_list() -> list[dict]:
     """Hardware GPUs from DXGI (accurate VRAM), enriched with driver info from CIM."""
     def _get():
         adapters = winapi.dxgi_adapters()
-        cim = hardware().get("gpu", []) if IS_WINDOWS else []
+        cim = (hardware_cached() or {}).get("gpu", []) if IS_WINDOWS else []
         for a in adapters:
             for c in cim:
                 if c.get("Name") and c["Name"].strip().lower() == a["name"].lower():
@@ -144,7 +171,8 @@ def gpu_list() -> list[dict]:
                     a["driver_date"] = c.get("DriverDate")
         return adapters
 
-    return cache.get("gpu_list", 300, _get)
+    ttl = 300 if (not IS_WINDOWS or hardware_cached()) else 15  # refresh soon if driver info wasn't ready yet
+    return cache.get("gpu_list", ttl, _get)
 
 
 def is_laptop() -> bool | None:

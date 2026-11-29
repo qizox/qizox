@@ -6,7 +6,7 @@ import uuid
 
 from ..core.util import data_dir, read_json, write_json
 from .backup import store
-from .base import Tweak, TweakError
+from .base import Tweak
 from .nvapi import SETTINGS, NvApiError, nvapi, value_label
 
 GAMES = [

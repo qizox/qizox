@@ -9,7 +9,7 @@ import time
 import psutil
 
 from . import winapi
-from .util import IS_WINDOWS, run
+from .util import IS_WINDOWS
 
 # Ending any of these can crash or destabilise Windows; NITRO PANEL refuses to do it.
 PROTECTED = {

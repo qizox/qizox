@@ -340,10 +340,32 @@ def set_gamma_ramp(device: str, channels: list[list[int]]) -> bool:
 # ---------------------------------------------------------------------------
 # Windows with visible top-level windows -> "Apps" in the process manager
 # ---------------------------------------------------------------------------
+_USER32_READY = False
+
+
+def _user32():
+    """user32 with explicit 64-bit-safe signatures for the window functions we call."""
+    global _USER32_READY
+    u = ctypes.windll.user32
+    if not _USER32_READY:
+        H = wintypes.HWND
+        u.IsWindowVisible.argtypes = [H]
+        u.GetWindow.argtypes = [H, UINT]
+        u.GetWindow.restype = H
+        u.GetWindowTextLengthW.argtypes = [H]
+        u.GetWindowTextW.argtypes = [H, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowThreadProcessId.argtypes = [H, POINTER(DWORD)]
+        u.GetWindowThreadProcessId.restype = DWORD
+        u.GetForegroundWindow.restype = H
+        u.GetForegroundWindow.argtypes = []
+        _USER32_READY = True
+    return u
+
+
 def pids_with_windows() -> dict[int, str]:
     if not IS_WINDOWS:
         return {}
-    user32 = ctypes.windll.user32
+    user32 = _user32()
     result: dict[int, str] = {}
     WNDENUMPROC = ctypes.WINFUNCTYPE(BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -358,7 +380,9 @@ def pids_with_windows() -> dict[int, str]:
         # Skip cloaked (e.g. suspended UWP) windows
         try:
             cloaked = ctypes.c_int(0)
-            ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, byref(cloaked), sizeof(cloaked))
+            dwm = ctypes.windll.dwmapi
+            dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, DWORD, c_void_p, DWORD]
+            dwm.DwmGetWindowAttribute(hwnd, 14, byref(cloaked), sizeof(cloaked))
             if cloaked.value:
                 return True
         except Exception:
@@ -377,7 +401,7 @@ def pids_with_windows() -> dict[int, str]:
 def foreground_pid() -> int | None:
     if not IS_WINDOWS:
         return None
-    user32 = ctypes.windll.user32
+    user32 = _user32()
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return None

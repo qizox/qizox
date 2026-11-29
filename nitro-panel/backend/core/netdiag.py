@@ -18,7 +18,7 @@ from collections import deque
 import psutil
 
 from .sensors import is_virtual_nic
-from .util import IS_WINDOWS, as_list, cache, log, powershell_json, run
+from .util import IS_WINDOWS, as_list, cache, powershell_json, run
 from .winapi import icmp_ping
 
 PUBLIC_TARGETS = [

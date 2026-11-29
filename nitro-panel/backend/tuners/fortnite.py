@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import time
 from pathlib import Path
 
 import psutil
 
-from ..core.util import IS_WINDOWS, cache, data_dir, sub_dir
+from ..core.util import IS_WINDOWS, cache, sub_dir
 from .backup import store
 
 EXE_NAME = "FortniteClient-Win64-Shipping.exe"

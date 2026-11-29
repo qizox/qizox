@@ -65,10 +65,12 @@ def _validate(servers: list[str]) -> list[str]:
 
 def _run_elevated(command: str) -> tuple[bool, str]:
     """Run one PowerShell command elevated (shows UAC). Command is built only from validated values."""
-    escaped = command.replace("'", "''")
+    import base64
+
+    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")  # avoids any quoting issues
     script = (
         "try { $p = Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru "
-        f"-ArgumentList '-NoProfile','-NonInteractive','-Command','{escaped}'; exit $p.ExitCode }} "
+        f"-ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; exit $p.ExitCode }} "
         "catch { Write-Output 'UAC_CANCELLED'; exit 1223 }"
     )
     code, out, err = powershell(script, timeout=120)
@@ -93,9 +95,10 @@ def apply(if_index: int, servers: list[str]) -> dict:
     key = f"dns.{idx}"
     store.remember(key, f"DNS servers ({adapter['name']})", before, "Automatic" if before["mode"] == "auto" else ", ".join(before["servers"]))
     if servers:
-        cmd = f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses {','.join(repr(s) for s in servers)}; Clear-DnsClientCache"
+        addrs = ",".join(f"'{s}'" for s in servers)  # validated IPv4 literals only
+        cmd = f"$ErrorActionPreference='Stop'; Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses {addrs}; Clear-DnsClientCache"
     else:
-        cmd = f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses; Clear-DnsClientCache"
+        cmd = f"$ErrorActionPreference='Stop'; Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses; Clear-DnsClientCache"
     ok, msg = _run_elevated(cmd)
     cache.invalidate("adapters")
     adapter = next((a for a in netdiag.adapters() if a.get("if_index") == idx), adapter)

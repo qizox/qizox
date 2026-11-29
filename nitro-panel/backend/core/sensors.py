@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 import urllib.request
@@ -11,7 +10,7 @@ import psutil
 
 from . import winapi
 from .sysinfo import cpu_base_mhz, cpu_model, disk_media_map
-from .util import IS_WINDOWS, log, powershell_json, as_list
+from .util import IS_WINDOWS, as_list, powershell_json
 
 
 # ---------------------------------------------------------------------------
@@ -92,10 +91,10 @@ class CpuTempMonitor:
         lhm = self._lhm_web()
         if lhm is not None:
             val, src = lhm, "LibreHardwareMonitor (web server)"
-        # 2. LHM/OHM WMI (checked every 60s, queried every 10s; PowerShell is relatively expensive)
+        # 2. LHM/OHM WMI (detected at start + every 5 min, queried every 10s; PowerShell is relatively expensive)
         if val is None and IS_WINDOWS:
             now = time.time()
-            if self._wmi_ns is None and now - self._wmi_checked > 60:
+            if self._wmi_ns is None and (self._wmi_checked == 0.0 or now - self._wmi_checked > 300):
                 self._wmi_checked = now
                 self._wmi_ns = self._detect_wmi()
             if self._wmi_ns and now - self._last_wmi > 10:

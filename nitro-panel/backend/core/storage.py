@@ -5,8 +5,6 @@ from __future__ import annotations
 import heapq
 import itertools
 import os
-import stat
-import string
 import threading
 import time
 import uuid

@@ -5,12 +5,11 @@ import os
 import secrets
 import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from .core import diagnostics, netdiag, storage, sysinfo, winapi
@@ -209,7 +208,7 @@ def fs_reveal(body: dict = Body(...)):
 @app.post("/api/storage/scan")
 def storage_scan(body: dict = Body(...)):
     res = storage.service.start(str(body.get("path", "")))
-    if "error" in res:
+    if res.get("error"):
         raise HTTPException(400, res["error"])
     return res
 
@@ -242,7 +241,7 @@ def storage_summary(job_id: str):
 @app.get("/api/storage/scan/{job_id}/node")
 def storage_node(job_id: str, path: str | None = None):
     res = _job(job_id).node(path)
-    if "error" in res:
+    if res.get("error"):
         raise HTTPException(400, res["error"])
     return res
 
