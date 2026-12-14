@@ -91,6 +91,7 @@ import app.glasslauncher.data.AppInfo
 import app.glasslauncher.data.IconStyle
 import app.glasslauncher.glass.GlassSurface
 import app.glasslauncher.glass.GlassTint
+import app.glasslauncher.glass.Lens
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -147,6 +148,8 @@ fun AppDrawer(
                 cornerRadius = 38.dp,
                 origin = { Offset(0f, (1f - sheet.progress) * heightPx) },
                 tint = GlassTint.Dark,
+                lens = Lens.Sheet,
+                sag = { sheet.sag },
             )
             DrawerContent(
                 apps, sheet, iconStyle, homeKeys, dockKeys, dockFull,

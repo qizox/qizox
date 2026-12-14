@@ -62,6 +62,7 @@ import app.glasslauncher.data.MAX_DOCK
 import app.glasslauncher.glass.GlassSurface
 import app.glasslauncher.glass.GlassSurfaceAuto
 import app.glasslauncher.glass.GlassTint
+import app.glasslauncher.glass.Lens
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -339,6 +340,7 @@ fun HomeScreen(
                 cornerRadius = 32.dp,
                 origin = { geo.dockRect.topLeft },
                 tint = GlassTint.Clear,
+                lens = Lens.Dock,
             )
 
             val tileDp = settings.iconSizeDp.dp

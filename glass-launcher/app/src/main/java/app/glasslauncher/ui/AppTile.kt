@@ -62,6 +62,13 @@ import app.glasslauncher.glass.GlassSurface
 import app.glasslauncher.glass.GlassTint
 import app.glasslauncher.glass.LocalGlass
 import kotlinx.coroutines.delay
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.geometry.Size
+import app.glasslauncher.data.IconKind
+import app.glasslauncher.glass.GlassCoat
+import app.glasslauncher.glass.Lens
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -95,9 +102,9 @@ val LabelStyle = TextStyle(
 )
 
 /**
- * One app on a rounded glass tile.
+ * One app on a liquid glass tile.
  *
- * Every per-frame value (position, press scale, wobble, jiggle) is read inside
+ * Every per-frame value (position, press, wobble, jiggle, stretch) is read in
  * layout/draw lambdas, so a moving or wobbling tile never recomposes.
  */
 @Composable
@@ -120,9 +127,13 @@ fun AppTile(
 ) {
     val env = LocalGlass.current
     val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val icon = rememberAppIcon(app, style)
+    val radius = tileSize * 0.27f
+    val lens = remember(tileSize) { Lens.tile(tileSize) }
 
     var pressed by remember { mutableStateOf(false) }
+    var touch by remember { mutableStateOf(Offset.Unspecified) }
     val press by animateFloatAsState(
         targetValue = when {
             isDragged -> 1.12f
@@ -131,6 +142,10 @@ fun AppTile(
         },
         animationSpec = if (pressed || isDragged) Motion.press else Motion.release,
         label = "press",
+    )
+    // Drives the glass itself: bloom under the finger, thicker lens.
+    val glow by animateFloatAsState(
+        if (pressed || isDragged) 1f else 0f, if (pressed) Motion.press else Motion.smooth, label = "glow",
     )
     val scaleTarget by animateFloatAsState(containerScale, Motion.smooth, label = "container")
     val labelAlpha by animateFloatAsState(
@@ -144,6 +159,17 @@ fun AppTile(
     val wobble = remember { Animatable(0f) }
     LaunchedEffect(pressed) {
         if (pressed) wobble.animateTo(-1f, Motion.press) else wobble.animateTo(0f, Motion.wobble)
+    }
+
+    // Liquid stretch along the drag direction; springs back (wobbling) when the finger stops.
+    val stretch = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    fun stretchBy(delta: Offset) {
+        val k = 0.012f
+        val target = Offset((delta.x * k).coerceIn(-0.22f, 0.22f), (delta.y * k).coerceIn(-0.22f, 0.22f))
+        scope.launch {
+            stretch.animateTo(target, Motion.stretchIn)
+            stretch.animateTo(Offset.Zero, Motion.stretchBack)
+        }
     }
 
     // Edit-mode jiggle, built from springs; only runs while editing.
@@ -161,7 +187,7 @@ fun AppTile(
         }
     }
 
-    // Compiled on first press, not at startup; null in Battery Saver / Off.
+    // Compiled on first press, not at startup; unused in Battery Saver / Off.
     val wobbleHolder = remember { WobbleHolder() }
     val wobbleEnabled = env.mode == GlassMode.SHADER
 
@@ -184,12 +210,15 @@ fun AppTile(
                 .graphicsLayer {
                     val s = press * scaleTarget
                     val w = wobble.value
-                    scaleX = s * (1f - 0.035f * w)
-                    scaleY = s * (1f + 0.035f * w)
+                    val st = stretch.value
+                    val sx = abs(st.x)
+                    val sy = abs(st.y)
+                    scaleX = s * (1f - 0.06f * w) * (1f + sx - 0.5f * sy)
+                    scaleY = s * (1f + 0.06f * w) * (1f + sy - 0.5f * sx)
                     val shader = if (wobbleEnabled && abs(w) > 0.02f) wobbleHolder.get() else null
                     renderEffect = if (shader != null) {
                         shader.setFloatUniform("uSize", size.width, size.height)
-                        shader.setFloatUniform("uAmp", w * 2.5.dp.toPx())
+                        shader.setFloatUniform("uAmp", w * 4.dp.toPx())
                         RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
                     } else {
                         null
@@ -198,6 +227,7 @@ fun AppTile(
                 .pointerInput(app.key) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        touch = down.position
                         pressed = true
                         val result = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                             var r = Press.Cancel
@@ -221,7 +251,7 @@ fun AppTile(
                                 pressed = false
                                 if (!currentEdit) {
                                     val p = position()
-                                    currentOnTap(Rect(p, androidx.compose.ui.geometry.Size(size.width.toFloat(), size.height.toFloat())))
+                                    currentOnTap(Rect(p, Size(size.width.toFloat(), size.height.toFloat())))
                                 }
                             }
                             Press.Cancel -> pressed = false
@@ -239,7 +269,10 @@ fun AppTile(
                                             break
                                         }
                                         val delta = ch.positionChange()
-                                        if (delta != Offset.Zero) currentOnDrag(delta)
+                                        if (delta != Offset.Zero) {
+                                            currentOnDrag(delta)
+                                            stretchBy(delta)
+                                        }
                                         ch.consume()
                                     }
                                 } finally {
@@ -250,21 +283,35 @@ fun AppTile(
                     }
                 }
         ) {
-            GlassSurface(
-                modifier = Modifier.fillMaxSize(),
-                cornerRadius = tileSize * 0.27f,
-                origin = position,
-                tint = if (icon?.glyph == true) GlassTint.Light else GlassTint.Clear,
-            ) {
-                if (icon != null) {
-                    Image(
-                        bitmap = icon.image,
-                        contentDescription = app.label,
-                        filterQuality = FilterQuality.Medium,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(if (icon.glyph) tileSize else tileSize * 0.74f),
-                    )
+            if (icon?.kind == IconKind.FULL) {
+                // iOS-style glossy icon: the icon is the glass shape, with a light coat.
+                Image(
+                    bitmap = icon.image,
+                    contentDescription = app.label,
+                    filterQuality = FilterQuality.Medium,
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(radius)),
+                )
+                GlassCoat(Modifier.fillMaxSize(), radius, press = { glow }, touch = { touch })
+            } else {
+                GlassSurface(
+                    modifier = Modifier.fillMaxSize(),
+                    cornerRadius = radius,
+                    origin = position,
+                    tint = GlassTint.Light,
+                    lens = lens,
+                    press = { glow },
+                    touch = { touch },
+                ) {
+                    if (icon != null) {
+                        Image(
+                            bitmap = icon.image,
+                            contentDescription = app.label,
+                            filterQuality = FilterQuality.Medium,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(if (icon.kind == IconKind.GLYPH) tileSize else tileSize * 0.74f),
+                        )
+                    }
                 }
             }
         }
@@ -327,26 +374,30 @@ private class WobbleHolder {
 
 private fun Offset.round() = IntOffset(x.roundToInt(), y.roundToInt())
 
-/** Plain icon (no glass), for drawer rows. */
+/** Small icon for drawer rows. */
 @Composable
 fun AppIconImage(app: AppInfo, style: IconStyle, size: Dp, modifier: Modifier = Modifier) {
     val icon = rememberAppIcon(app, style)
+    val shape = RoundedCornerShape(size * 0.27f)
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        if (icon != null) {
-            if (icon.glyph) {
+        when (icon?.kind) {
+            null -> Unit
+            IconKind.FULL -> Image(
+                bitmap = icon.image, contentDescription = null, filterQuality = FilterQuality.Medium,
+                modifier = Modifier.fillMaxSize().clip(shape),
+            )
+            IconKind.GLYPH, IconKind.INSET -> {
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(Color(0x26FFFFFF), RoundedCornerShape(size * 0.27f))
-                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(size * 0.27f))
+                        .background(Color(0x26FFFFFF), shape)
+                        .border(1.dp, Color(0x40FFFFFF), shape)
+                )
+                Image(
+                    bitmap = icon.image, contentDescription = null, filterQuality = FilterQuality.Medium,
+                    modifier = Modifier.size(if (icon.kind == IconKind.GLYPH) size else size * 0.74f),
                 )
             }
-            Image(
-                bitmap = icon.image,
-                contentDescription = null,
-                filterQuality = FilterQuality.Medium,
-                modifier = Modifier.fillMaxSize(),
-            )
         }
     }
 }

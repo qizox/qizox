@@ -23,7 +23,7 @@ data class LauncherSettings(
     val intensity: GlassIntensity = GlassIntensity.HIGH,
     val iconSizeDp: Int = 60,
     val columns: Int = 4,
-    val iconStyle: IconStyle = IconStyle.COLOR,
+    val iconStyle: IconStyle = IconStyle.CLEAR,
     val showLabels: Boolean = true,
     val lockScreenToo: Boolean = false,
 )
@@ -67,7 +67,7 @@ class SettingsRepository(context: Context) {
             iconSizeDp = (p[K.iconSize] ?: 60).coerceIn(MIN_ICON_DP, MAX_ICON_DP),
             columns = (p[K.columns] ?: 4).coerceIn(3, 6),
             iconStyle = p[K.iconStyle]?.let { runCatching { IconStyle.valueOf(it) }.getOrNull() }
-                ?: IconStyle.COLOR,
+                ?: IconStyle.CLEAR,
             showLabels = p[K.showLabels] ?: true,
             lockScreenToo = p[K.lockScreen] ?: false,
         )
@@ -89,7 +89,7 @@ class SettingsRepository(context: Context) {
                 iconSizeDp = p[K.iconSize] ?: 60,
                 columns = p[K.columns] ?: 4,
                 iconStyle = p[K.iconStyle]?.let { runCatching { IconStyle.valueOf(it) }.getOrNull() }
-                    ?: IconStyle.COLOR,
+                    ?: IconStyle.CLEAR,
                 showLabels = p[K.showLabels] ?: true,
                 lockScreenToo = p[K.lockScreen] ?: false,
             )

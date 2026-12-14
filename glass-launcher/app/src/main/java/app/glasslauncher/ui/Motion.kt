@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Offset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /** Every animation in the launcher is a spring. No tweens anywhere. */
 object Motion {
@@ -22,8 +23,14 @@ object Motion {
     val wobble = spring<Float>(dampingRatio = 0.26f, stiffness = 520f)
     /** Icons sliding to a new slot. */
     val position = spring(dampingRatio = 0.78f, stiffness = 420f, visibilityThreshold = Offset(0.5f, 0.5f))
+    /** Drag stretch following the finger's speed. */
+    val stretchIn = spring(dampingRatio = 0.8f, stiffness = 900f, visibilityThreshold = Offset(0.001f, 0.001f))
+    /** Drag stretch relaxing once the finger slows: underdamped, so it jiggles like liquid. */
+    val stretchBack = spring(dampingRatio = 0.3f, stiffness = 260f, visibilityThreshold = Offset(0.001f, 0.001f))
     /** Sheets (drawer, settings). */
     val sheet = spring<Float>(dampingRatio = 0.86f, stiffness = 300f)
+    val sagIn = spring<Float>(dampingRatio = 0.9f, stiffness = 1400f)
+    val sagOut = spring<Float>(dampingRatio = 0.32f, stiffness = 240f)
     /** Fades / scale changes that should not bounce. */
     val smooth = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f)
     /** Edit-mode jiggle half-swing. Critically damped, so each swing is a spring too. */
@@ -40,9 +47,14 @@ object Motion {
 class SheetState(private val scope: CoroutineScope) {
     var progress by mutableFloatStateOf(0f)
         private set
+    /** How far the middle of the top edge dips (px): the sheet's "liquid" lag. */
+    var sag by mutableFloatStateOf(0f)
+        private set
     /** Travel distance in px (screen height); set by the root layout. */
     var heightPx = 1f
+    var maxSagPx = 120f
     private var job: Job? = null
+    private var sagJob: Job? = null
 
     val isVisible get() = progress > 0.001f
 
@@ -54,6 +66,7 @@ class SheetState(private val scope: CoroutineScope) {
     fun dragBy(dyPx: Float) {
         stop()
         progress = (progress - dyPx / heightPx).coerceIn(0f, 1f)
+        kickSag(abs(dyPx) * 2.2f)
     }
 
     /** @param velocityY px/s, positive = downward. */
@@ -71,18 +84,35 @@ class SheetState(private val scope: CoroutineScope) {
 
     fun snapClosed() {
         stop()
+        sagJob?.cancel()
         progress = 0f
+        sag = 0f
+    }
+
+    private fun kickSag(target: Float) {
+        val t = target.coerceAtMost(maxSagPx)
+        sagJob?.cancel()
+        sagJob = scope.launch {
+            animate(sag, t, animationSpec = Motion.sagIn) { v, _ -> sag = v }
+            animate(sag, 0f, animationSpec = Motion.sagOut) { v, _ -> sag = v }
+        }
     }
 
     private fun animateTo(target: Float, velocityY: Float) {
         stop()
+        sagJob?.cancel()
         job = scope.launch {
             animate(
                 initialValue = progress,
                 targetValue = target,
                 initialVelocity = -velocityY / heightPx,
                 animationSpec = Motion.sheet,
-            ) { value, _ -> progress = value }
+            ) { value, velocity ->
+                progress = value
+                // The faster it travels, the more the top edge lags behind.
+                sag = (abs(velocity) * heightPx * 0.018f).coerceAtMost(maxSagPx)
+            }
+            sag = 0f
         }
     }
 }

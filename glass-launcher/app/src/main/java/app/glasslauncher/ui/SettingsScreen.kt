@@ -59,6 +59,8 @@ import app.glasslauncher.data.IconStyle
 import app.glasslauncher.data.LauncherSettings
 import app.glasslauncher.data.MAX_ICON_DP
 import app.glasslauncher.data.MIN_ICON_DP
+import app.glasslauncher.glass.GlassMode
+import app.glasslauncher.glass.GlassShaders
 import app.glasslauncher.glass.GlassSurfaceAuto
 import app.glasslauncher.glass.GlassTint
 import kotlin.math.roundToInt
@@ -70,6 +72,7 @@ fun SettingsScreen(
     wallpaper: ImageBitmap?,
     wallpaperBusy: Boolean,
     powerSave: Boolean,
+    glassMode: GlassMode,
     isDefaultHome: Boolean,
     onChange: ((LauncherSettings) -> LauncherSettings) -> Unit,
     onPickWallpaper: () -> Unit,
@@ -141,13 +144,16 @@ fun SettingsScreen(
                     options = listOf("Off", "Low", "High"),
                     selected = settings.intensity.ordinal,
                 ) { i -> onChange { it.copy(intensity = GlassIntensity.entries[i]) } }
-                if (powerSave) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "Battery Saver is on, so glass is showing a static frosted look with no shader.",
-                        color = Color(0xFFFFD27A), fontSize = 13.sp,
-                    )
+                Spacer(Modifier.height(10.dp))
+                val error = GlassShaders.glassError
+                val (status, color) = when {
+                    glassMode == GlassMode.PLAIN -> "Glass is off." to Color(0x99FFFFFF)
+                    error != null -> "Frosted fallback: this phone rejected the glass shader ($error)." to Color(0xFFFF8A80)
+                    glassMode == GlassMode.FROSTED ->
+                        "Battery Saver is on, so glass is a static frosted look with no shader." to Color(0xFFFFD27A)
+                    else -> "Liquid glass shader running on the GPU." to Color(0xFF7CE38B)
                 }
+                Text("Renderer: $status", color = color, fontSize = 13.sp)
             }
 
             Card("Icons") {
@@ -173,12 +179,12 @@ fun SettingsScreen(
                 Spacer(Modifier.height(6.dp))
                 Label("Style")
                 Segmented(
-                    options = listOf("Color", "Clear glass"),
+                    options = listOf("Glossy", "Clear glass"),
                     selected = settings.iconStyle.ordinal,
                 ) { i -> onChange { it.copy(iconStyle = IconStyle.entries[i]) } }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Clear glass uses the app's themed icon in white, when it has one.",
+                    "Clear glass: the app's themed glyph on pure glass. Glossy: full-colour icons with a glass coat.",
                     color = Color(0x99FFFFFF), fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(12.dp))

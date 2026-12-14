@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -135,9 +136,13 @@ fun LauncherRoot(vm: LauncherViewModel) {
         powerSave -> GlassMode.FROSTED
         else -> GlassMode.SHADER
     }
-    val backdrop = remember(glassSource, rootSize) {
+    val backdrop = remember(glassSource, wallpaper, rootSize) {
         val src = glassSource
-        if (src != null && rootSize.width > 0 && rootSize.height > 0) GlassBackdrop(src, rootSize) else null
+        if (src != null && rootSize.width > 0 && rootSize.height > 0) {
+            GlassBackdrop(src, wallpaper?.asAndroidBitmap(), rootSize)
+        } else {
+            null
+        }
     }
     val env = remember(backdrop, mode, intensity, density.density) {
         GlassEnv(backdrop, mode, GlassParams.of(intensity), density.density)
@@ -158,6 +163,7 @@ fun LauncherRoot(vm: LauncherViewModel) {
                 .onSizeChanged {
                     rootSize = it
                     sheet.heightPx = it.height.toFloat().coerceAtLeast(1f)
+                    sheet.maxSagPx = 44f * density.density
                 }
         ) {
             WallpaperLayer(wallpaper)
@@ -209,6 +215,7 @@ fun LauncherRoot(vm: LauncherViewModel) {
                         wallpaper = wallpaper,
                         wallpaperBusy = wallpaperBusy,
                         powerSave = powerSave,
+                        glassMode = mode,
                         isDefaultHome = isDefaultHome,
                         onChange = vm::updateSettings,
                         onPickWallpaper = launchPicker,

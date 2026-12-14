@@ -16,9 +16,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-/** [glyph] = a white monochrome glyph meant to sit on glass, not a full icon. */
+enum class IconKind {
+    /** Adaptive icon drawn edge to edge (no system mask); we clip it to our glass shape. */
+    FULL,
+    /** Glyph or foreground layer meant to sit directly on a clear glass tile. */
+    GLYPH,
+    /** Legacy (non-adaptive) icon with its own shape; drawn smaller on a glass tile. */
+    INSET,
+}
+
 @Immutable
-class AppIcon(val image: ImageBitmap, val glyph: Boolean)
+class AppIcon(val image: ImageBitmap, val kind: IconKind)
 
 /**
  * Icons are rendered once to a bitmap at a single size and kept in a
@@ -41,27 +49,41 @@ class IconCache(context: Context, private val apps: AppRepository) {
         peek(app, style)?.let { return it }
         return withContext(Dispatchers.IO) {
             val info = apps.activityInfo(app.key) ?: return@withContext null
-            var glyph = false
+            var kind = IconKind.INSET
             val bitmap = runCatching {
                 val drawable = if (apps.isMainUser(app)) info.getIcon(dpi) else info.getBadgedIcon(dpi)
-                val mono = (drawable as? AdaptiveIconDrawable)?.monochrome
-                if (style == IconStyle.CLEAR && mono != null) {
-                    glyph = true
-                    // Themed-icon glyph in white, to sit directly on clear glass.
-                    val s = sizePx
+                val s = sizePx
+                // Adaptive layers are 108 units with the visible 72 in the middle:
+                // drawing them at 1.5x, offset by -0.25, maps the visible area to the bitmap.
+                fun layers(vararg ds: android.graphics.drawable.Drawable?, white: Boolean = false) =
                     Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888).also { bmp ->
-                        val d = mono.mutate()
-                        // Adaptive layers are 108 units with a 72 unit visible area.
-                        d.setBounds(-s / 4, -s / 4, s + s / 4, s + s / 4)
-                        d.colorFilter = PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
-                        d.draw(Canvas(bmp))
+                        val canvas = Canvas(bmp)
+                        for (layer in ds) {
+                            val d = layer?.mutate() ?: continue
+                            d.setBounds(-s / 4, -s / 4, s + s / 4, s + s / 4)
+                            if (white) d.colorFilter = PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+                            d.draw(canvas)
+                        }
                     }
-                } else {
-                    drawable.toBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+                val adaptive = drawable as? AdaptiveIconDrawable
+                when {
+                    adaptive == null -> drawable.toBitmap(s, s, Bitmap.Config.ARGB_8888)
+                    style == IconStyle.CLEAR && adaptive.monochrome != null -> {
+                        kind = IconKind.GLYPH
+                        layers(adaptive.monochrome, white = true)
+                    }
+                    style == IconStyle.CLEAR && adaptive.foreground != null -> {
+                        kind = IconKind.GLYPH
+                        layers(adaptive.foreground)
+                    }
+                    else -> {
+                        kind = IconKind.FULL
+                        layers(adaptive.background, adaptive.foreground)
+                    }
                 }
             }.getOrNull() ?: return@withContext null
             bitmap.prepareToDraw()
-            AppIcon(bitmap.asImageBitmap(), glyph).also { cache.put(cacheKey(app.key, style), it) }
+            AppIcon(bitmap.asImageBitmap(), kind).also { cache.put(cacheKey(app.key, style), it) }
         }
     }
 
