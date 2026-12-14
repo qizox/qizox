@@ -1,0 +1,74 @@
+// A glass lens drawn over a layer's own content (RenderEffect input
+// "content"): slider and toggle thumbs, the segmented-control droplet, the
+// scrubber bubble. Two shapes merge with a smooth minimum, so a droplet can
+// flow from one place to another. Outside the shapes content passes through.
+uniform shader content;
+
+uniform float4 uShapeA;    // centre x, centre y, width, height
+uniform float4 uShapeB;    // second shape; width 0 = unused
+uniform float uMerge;      // smooth-min radius (px)
+uniform float uDp;
+uniform float uLens;       // 0 = solid knob, 1 = clear magnifying lens
+uniform float4 uKnob;      // knob colour when solid (premultiplied rgb, a)
+uniform float uMagnify;
+uniform float uRefract;
+uniform float2 uLight;
+uniform float uSpecular;
+uniform float uEdgeDark;
+uniform float4 uShadow;    // y offset, blur, alpha, -
+uniform float4 uTint;      // lens tint (rgb, amount)
+
+float capsule(float2 xy, float4 s) {
+    float2 hs = s.zw * 0.5;
+    return sdShape(xy - s.xy, hs, min(hs.x, hs.y), 2.0);
+}
+
+float field(float2 xy) {
+    float a = capsule(xy, uShapeA);
+    if (uShapeB.z > 0.0) {
+        a = smin(a, capsule(xy, uShapeB), uMerge);
+    }
+    return a;
+}
+
+half4 main(float2 xy) {
+    half4 under = content.eval(xy);
+    float d = field(xy);
+
+    float shadowA = 0.0;
+    if (uShadow.z > 0.0) {
+        float ds = field(xy - float2(0.0, uShadow.x));
+        float t = clamp((ds + uShadow.y * 0.25) / (uShadow.y * 1.25), 0.0, 1.0);
+        shadowA = uShadow.z * (1.0 - t) * (1.0 - t);
+    }
+    float cov = clamp(0.5 - d, 0.0, 1.0);
+    half4 bg = under * half(1.0 - shadowA) + half4(0.0, 0.0, 0.0, half(shadowA)) * (1.0 - under.a);
+    if (cov <= 0.0) {
+        return bg;
+    }
+
+    float e = 0.75;
+    float2 g = float2(field(xy + float2(e, 0.0)) - field(xy - float2(e, 0.0)),
+                      field(xy + float2(0.0, e)) - field(xy - float2(0.0, e)));
+    float2 n = g / max(length(g), 0.0001);
+    float inward = max(-d, 0.0);
+    float minDim = min(uShapeA.z, uShapeA.w);
+    float bezel = clamp(minDim * 0.3, 3.0 * uDp, 14.0 * uDp);
+    float bend = bezelBend(inward, bezel);
+
+    // Lens: magnify around the main shape's centre, bend at the rim.
+    float2 c0 = uShapeA.xy;
+    float2 src = c0 + (xy - c0) * (1.0 - uMagnify * uLens) + n * bend * uRefract * uLens;
+    half4 refr = content.eval(src);
+    float3 glassRgb = float3(refr.rgb) + float3(uTint.rgb) * uTint.a * (1.0 - float(refr.a));
+    float glassA = float(refr.a) + uTint.a * (1.0 - float(refr.a));
+    float3 knobRgb = uKnob.rgb;
+    float3 rgb = mix(knobRgb, glassRgb, uLens);
+    float a = mix(uKnob.a, glassA, uLens);
+    // Light the rim (works on premultiplied colour: add light, keep alpha >= light).
+    float3 lit = rimLight(rgb, n, inward, bezel, uLight, uSpecular * (0.45 + 0.55 * uLens), uEdgeDark, uDp);
+    float extra = max(max(lit.r - rgb.r, lit.g - rgb.g), max(lit.b - rgb.b, 0.0));
+    a = clamp(max(a, a + extra), 0.0, 1.0);
+    half4 glass = half4(half3(clamp(lit, 0.0, 1.0)), half(a));
+    return glass * half(cov) + bg * half(1.0 - cov * a);
+}

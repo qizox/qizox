@@ -2,15 +2,13 @@ package app.glasslauncher.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -39,8 +37,6 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -51,48 +47,56 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import app.glasslauncher.data.AppInfo
-import app.glasslauncher.data.IconStyle
+import app.glasslauncher.data.LauncherSettings
+import app.glasslauncher.glass.GlassStyle
 import app.glasslauncher.glass.GlassSurface
-import app.glasslauncher.glass.GlassTint
-import app.glasslauncher.glass.Lens
+import app.glasslauncher.glass.GlassSurfaceAuto
+import app.glasslauncher.ui.design.GlassCircleButton
+import app.glasslauncher.ui.design.Haptics
+import app.glasslauncher.ui.design.LocalPalette
+import app.glasslauncher.ui.design.Type
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 private sealed interface DrawerEntry {
@@ -111,7 +115,11 @@ private sealed interface DrawerEntry {
 fun AppDrawer(
     apps: List<AppInfo>,
     sheet: SheetState,
-    iconStyle: IconStyle,
+    settings: LauncherSettings,
+    screenRadius: Float?,
+    menus: MenuController,
+    focusSearch: Boolean,
+    onSearchFocused: () -> Unit,
     homeKeys: Set<String>,
     dockKeys: Set<String>,
     dockFull: Boolean,
@@ -120,17 +128,20 @@ fun AppDrawer(
     onAddDock: (AppInfo) -> Unit,
     onAppInfo: (AppInfo) -> Unit,
     onUninstall: (AppInfo) -> Unit,
+    loadShortcuts: suspend (AppInfo) -> List<AppShortcut>,
     onOpenSettings: () -> Unit,
 ) {
+    val density = LocalDensity.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val heightPx = constraints.maxHeight.toFloat()
         val screenH = maxHeight
+        // The sheet's top corners follow the screen's own corners.
+        val radius = with(density) { (screenRadius ?: 38.dp.toPx()).toDp() }
 
-        // Dim the wallpaper behind the sheet.
         Box(
             Modifier
                 .fillMaxSize()
-                .drawBehind { drawRect(Color.Black.copy(alpha = 0.28f * sheet.progress.coerceIn(0f, 1f))) }
+                .drawBehind { drawRect(Color.Black.copy(alpha = 0.18f * sheet.progress.coerceIn(0f, 1f))) }
         )
 
         Box(
@@ -145,26 +156,28 @@ fun AppDrawer(
                     .fillMaxWidth()
                     .wrapContentHeight(Alignment.Top, unbounded = true)
                     .requiredHeight(screenH + 96.dp),
-                cornerRadius = 38.dp,
+                cornerRadius = radius,
                 origin = { Offset(0f, (1f - sheet.progress) * heightPx) },
-                tint = GlassTint.Dark,
-                lens = Lens.Sheet,
+                style = GlassStyle.Frosted,
+                shadow = 0f,
                 sag = { sheet.sag },
             )
             DrawerContent(
-                apps, sheet, iconStyle, homeKeys, dockKeys, dockFull,
-                onLaunch, onAddHome, onAddDock, onAppInfo, onUninstall, onOpenSettings,
+                apps, sheet, settings, menus, focusSearch, onSearchFocused, homeKeys, dockKeys, dockFull,
+                onLaunch, onAddHome, onAddDock, onAppInfo, onUninstall, loadShortcuts, onOpenSettings,
             )
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerContent(
     apps: List<AppInfo>,
     sheet: SheetState,
-    iconStyle: IconStyle,
+    settings: LauncherSettings,
+    menus: MenuController,
+    focusSearch: Boolean,
+    onSearchFocused: () -> Unit,
     homeKeys: Set<String>,
     dockKeys: Set<String>,
     dockFull: Boolean,
@@ -173,12 +186,21 @@ private fun DrawerContent(
     onAddDock: (AppInfo) -> Unit,
     onAppInfo: (AppInfo) -> Unit,
     onUninstall: (AppInfo) -> Unit,
+    loadShortcuts: suspend (AppInfo) -> List<AppShortcut>,
     onOpenSettings: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val haptics = LocalHapticFeedback.current
+    val pal = LocalPalette.current
+    val focus = remember { FocusRequester() }
+
+    LaunchedEffect(focusSearch) {
+        if (focusSearch) {
+            runCatching { focus.requestFocus() }
+            onSearchFocused()
+        }
+    }
 
     val entries by remember(apps) {
         derivedStateOf {
@@ -245,6 +267,31 @@ private fun DrawerContent(
         onDragStopped = { v -> sheet.settle(v) },
     )
 
+    fun showMenu(app: AppInfo, bounds: Rect) {
+        scope.launch {
+            val shortcuts = withTimeoutOrNull(250) { loadShortcuts(app) }.orEmpty()
+            val r = android.graphics.Rect(
+                bounds.left.roundToInt(), bounds.top.roundToInt(), bounds.right.roundToInt(), bounds.bottom.roundToInt(),
+            )
+            val onHome = app.key in homeKeys || app.key in dockKeys
+            val entries = buildList {
+                shortcuts.forEach { s -> add(MenuEntry(s.label, image = s.icon) { s.start(r) }) }
+                var first = shortcuts.isNotEmpty()
+                if (!onHome) {
+                    add(MenuEntry("Add to Home Screen", Icons.Filled.Add, groupStart = first) { onAddHome(app) })
+                    first = false
+                }
+                if (app.key !in dockKeys && !dockFull) {
+                    add(MenuEntry("Add to Dock", Icons.Filled.Add, groupStart = first) { onAddDock(app) })
+                    first = false
+                }
+                add(MenuEntry("App Info", Icons.Filled.Info, groupStart = first) { onAppInfo(app) })
+                if (!app.isSystem) add(MenuEntry("Delete App", Icons.Filled.Delete, destructive = true) { onUninstall(app) })
+            }
+            menus.show(MenuRequest(app.key, bounds, entries, scrim = true))
+        }
+    }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -252,38 +299,42 @@ private fun DrawerContent(
             .nestedScroll(connection)
     ) {
         Column(dragHeader.fillMaxWidth()) {
-            Box(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 12.dp), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(40.dp, 5.dp).background(Color(0x66FFFFFF), CircleShape))
+            Box(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(36.dp, 5.dp).drawBehind {
+                        drawRoundRect(pal.tertiary, cornerRadius = CornerRadius(size.height / 2f))
+                    }
+                )
             }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SearchField(
+                SearchCapsuleField(
                     value = query,
                     onValueChange = { query = it },
                     onGo = {
                         (entries.firstOrNull { it is DrawerEntry.Row } as? DrawerEntry.Row)?.let { onLaunch(it.app, Rect.Zero) }
                     },
+                    focus = focus,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
-                Box(
-                    Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x1FFFFFFF))
-                        .border(1.dp, Color(0x29FFFFFF), CircleShape)
-                        .clickable(onClick = onOpenSettings),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Filled.Settings, "Settings", tint = Color.White, modifier = Modifier.size(22.dp))
-                }
+                GlassCircleButton(
+                    Icons.Filled.Settings, "Settings", onOpenSettings,
+                    style = GlassStyle.Lite, parent = GlassStyle.Frosted,
+                )
             }
             Spacer(Modifier.height(8.dp))
         }
 
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        var listRoot by remember { mutableStateOf(Offset.Zero) }
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onGloballyPositioned { listRoot = it.positionInRoot() }
+        ) {
             val bottom = WindowInsets.navigationBars.union(WindowInsets.ime).asPaddingValues()
             LazyColumn(
                 state = listState,
@@ -294,72 +345,128 @@ private fun DrawerContent(
                     when (e) {
                         is DrawerEntry.Header -> Text(
                             text = e.letter.toString(),
-                            color = Color(0x99FFFFFF),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            style = Type.footnote.copy(fontWeight = FontWeight.SemiBold),
+                            color = pal.secondary,
                             modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 4.dp),
                         )
                         is DrawerEntry.Row -> DrawerRow(
                             app = e.app,
-                            style = iconStyle,
-                            onHome = e.app.key in homeKeys,
-                            inDock = e.app.key in dockKeys,
-                            dockFull = dockFull,
+                            settings = settings,
                             onLaunch = onLaunch,
-                            onAddHome = onAddHome,
-                            onAddDock = onAddDock,
-                            onAppInfo = onAppInfo,
-                            onUninstall = onUninstall,
+                            onLongPress = ::showMenu,
                         )
                     }
                 }
             }
 
-            // A-Z scrubber.
-            val sections = sectionIndex
-            if (sections.size > 1) {
-                var lastLetter by remember { mutableStateOf<Char?>(null) }
-                Column(
-                    Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 4.dp)
-                        .width(24.dp)
-                        .pointerInput(sections) {
-                            fun jump(y: Float) {
-                                val i = (y / size.height * sections.size).toInt().coerceIn(0, sections.size - 1)
-                                val (letter, index) = sections[i]
-                                if (letter != lastLetter) {
-                                    lastLetter = letter
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    scope.launch { listState.scrollToItem(index) }
-                                }
-                            }
-                            awaitEachGesture {
-                                val down = awaitFirstDown()
-                                down.consume()
-                                jump(down.position.y)
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!ch.pressed) break
-                                    ch.consume()
-                                    jump(ch.position.y)
-                                }
-                                lastLetter = null
-                            }
-                        },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    for ((letter, _) in sections) {
-                        Text(
-                            letter.toString(),
-                            color = Color(0xCCFFFFFF),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(vertical = 1.dp),
-                        )
+            Scrubber(
+                sections = sectionIndex,
+                listRoot = { listRoot },
+                onJump = { index -> scope.launch { listState.scrollToItem(index) } },
+                modifier = Modifier.align(Alignment.CenterEnd),
+            )
+        }
+    }
+}
+
+/** Glass A-Z index. A glass lens bubble follows the finger with the letter, iOS-style. */
+@Composable
+private fun Scrubber(
+    sections: List<Pair<Char, Int>>,
+    listRoot: () -> Offset,
+    onJump: (Int) -> Unit,
+    modifier: Modifier,
+) {
+    if (sections.size <= 1) return
+    val pal = LocalPalette.current
+    val view = LocalView.current
+    val density = LocalDensity.current
+    var active by remember { mutableStateOf<Char?>(null) }
+    var fingerY by remember { mutableFloatStateOf(0f) }
+    var columnTop by remember { mutableFloatStateOf(0f) }
+    val bubble by animateFloatAsState(if (active != null) 1f else 0f, Motion.island, label = "bubble")
+
+    Box(modifier.fillMaxHeight()) {
+        if (bubble > 0.01f) {
+            val size = 64.dp
+            val sizePx = with(density) { size.toPx() }
+            val y = (columnTop + fingerY - sizePx / 2f)
+            val x = with(density) { -84.dp.toPx() }
+            GlassSurface(
+                modifier = Modifier
+                    .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                    .size(size)
+                    .graphicsLayer {
+                        scaleX = bubble
+                        scaleY = bubble
+                        alpha = bubble.coerceIn(0f, 1f)
+                    },
+                cornerRadius = size / 2,
+                origin = {
+                    // Root position of the bubble: list box + the scrubber's right edge offset.
+                    val r = listRoot()
+                    Offset(r.x + view.width - with(density) { 30.dp.toPx() } + x, r.y + y)
+                },
+                style = GlassStyle.Regular,
+                shadow = 0.8f,
+            ) {
+                Text(
+                    (active ?: ' ').toString(),
+                    style = Type.title1,
+                    color = pal.label,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+        }
+
+        GlassSurfaceAuto(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 6.dp)
+                .width(24.dp)
+                .onGloballyPositioned { columnTop = it.positionInRoot().y - listRoot().y }
+                .pointerInput(sections) {
+                    fun jump(y: Float) {
+                        fingerY = y.coerceIn(0f, size.height.toFloat())
+                        val i = (y / size.height * sections.size).toInt().coerceIn(0, sections.size - 1)
+                        val (letter, index) = sections[i]
+                        if (letter != active) {
+                            active = letter
+                            Haptics.tick(view)
+                            onJump(index)
+                        }
                     }
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        down.consume()
+                        jump(down.position.y)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) break
+                            ch.consume()
+                            jump(ch.position.y)
+                        }
+                        active = null
+                    }
+                },
+            cornerRadius = 12.dp,
+            style = GlassStyle.Lite,
+            parent = GlassStyle.Frosted,
+            shadow = 0f,
+        ) {
+            Column(
+                Modifier.padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                for ((letter, _) in sections) {
+                    Text(
+                        letter.toString(),
+                        style = Type.caption2.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (letter == active) pal.blue else pal.secondary,
+                        modifier = Modifier.padding(vertical = 0.5.dp),
+                    )
                 }
             }
         }
@@ -370,114 +477,107 @@ private fun DrawerContent(
 @Composable
 private fun DrawerRow(
     app: AppInfo,
-    style: IconStyle,
-    onHome: Boolean,
-    inDock: Boolean,
-    dockFull: Boolean,
+    settings: LauncherSettings,
     onLaunch: (AppInfo, Rect) -> Unit,
-    onAddHome: (AppInfo) -> Unit,
-    onAddDock: (AppInfo) -> Unit,
-    onAppInfo: (AppInfo) -> Unit,
-    onUninstall: (AppInfo) -> Unit,
+    onLongPress: (AppInfo, Rect) -> Unit,
 ) {
-    var menu by remember { mutableStateOf(false) }
-    val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
+    val pal = LocalPalette.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        if (pressed) 0.96f else 1f, if (pressed) Motion.press else Motion.release, label = "row",
+        if (pressed) 0.97f else 1f, if (pressed) Motion.press else Motion.release, label = "row",
     )
     val iconCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    fun bounds() = iconCoords[0]?.takeIf { it.isAttached }?.boundsInRoot() ?: Rect.Zero
 
-    Box {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(62.dp)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .combinedClickable(
-                    interactionSource = interaction,
-                    indication = null,
-                    onClick = {
-                        val r = iconCoords[0]?.takeIf { it.isAttached }?.boundsInRoot() ?: Rect.Zero
-                        onLaunch(app, r)
-                    },
-                    onLongClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        menu = true
-                    },
-                )
-                .padding(start = 20.dp, end = 32.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AppIconImage(app, style, 46.dp, Modifier.onPlaced { iconCoords[0] = it })
-            Spacer(Modifier.width(16.dp))
-            Text(
-                app.label,
-                color = Color.White,
-                fontSize = 17.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = { onLaunch(app, bounds()) },
+                onLongClick = {
+                    Haptics.longPress(view)
+                    onLongPress(app, bounds())
+                },
             )
-        }
-        DropdownMenu(
-            expanded = menu,
-            onDismissRequest = { menu = false },
-            containerColor = MenuColor,
-            shape = MenuShape,
-        ) {
-            MenuItem(if (onHome) "On Home Screen" else "Add to Home Screen", Icons.Filled.Add, enabled = !onHome && !inDock) {
-                menu = false; onAddHome(app)
-            }
-            MenuItem(if (inDock) "In Dock" else "Add to Dock", Icons.Filled.Add, enabled = !inDock && !dockFull) {
-                menu = false; onAddDock(app)
-            }
-            MenuItem("App info", Icons.Filled.Info) { menu = false; onAppInfo(app) }
-            if (!app.isSystem) {
-                MenuItem("Uninstall", Icons.Filled.Delete) { menu = false; onUninstall(app) }
-            }
-        }
+            .padding(start = 20.dp, end = 40.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassAppIcon(
+            app = app,
+            style = settings.iconStyle,
+            tint = settings.iconTint,
+            size = 46.dp,
+            modifier = Modifier.onPlaced { iconCoords[0] = it },
+        )
+        Spacer(Modifier.width(16.dp))
+        Text(
+            app.label,
+            style = Type.body,
+            color = pal.label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
+/** Glass search capsule (Lite glass on the frosted sheet). */
 @Composable
-private fun SearchField(value: String, onValueChange: (String) -> Unit, onGo: () -> Unit, modifier: Modifier) {
-    val shape = RoundedCornerShape(22.dp)
-    Row(
-        modifier
-            .height(44.dp)
-            .clip(shape)
-            .background(Color(0x1FFFFFFF))
-            .border(1.dp, Color(0x29FFFFFF), shape)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun SearchCapsuleField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onGo: () -> Unit,
+    focus: FocusRequester,
+    modifier: Modifier,
+) {
+    val pal = LocalPalette.current
+    GlassSurfaceAuto(
+        modifier = modifier.height(44.dp),
+        cornerRadius = 22.dp,
+        style = GlassStyle.Lite,
+        parent = GlassStyle.Frosted,
+        shadow = 0f,
     ) {
-        Icon(Icons.Filled.Search, null, tint = Color(0xB3FFFFFF), modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(8.dp))
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (value.isEmpty()) Text("Search apps", color = Color(0x80FFFFFF), fontSize = 16.sp)
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
-                textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
-                cursorBrush = SolidColor(Color.White),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { onGo() }),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        if (value.isNotEmpty()) {
-            Icon(
-                Icons.Filled.Clear, "Clear", tint = Color(0xB3FFFFFF),
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .clickable { onValueChange("") },
-            )
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Search, null, tint = pal.secondary, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Text("Search", style = Type.body, color = pal.secondary)
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = Type.body.copy(color = pal.label),
+                    cursorBrush = SolidColor(pal.blue),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { onGo() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+            }
+            if (value.isNotEmpty()) {
+                Icon(
+                    Icons.Filled.Clear, "Clear", tint = pal.secondary,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown().consume()
+                                if (waitForUpOrCancellation() != null) onValueChange("")
+                            }
+                        },
+                )
+            }
         }
     }
 }

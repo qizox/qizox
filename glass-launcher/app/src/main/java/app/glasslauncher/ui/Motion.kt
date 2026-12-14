@@ -13,12 +13,28 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-/** Every animation in the launcher is a spring. No tweens anywhere. */
+/**
+ * Every animation in the launcher is a spring. No tweens anywhere. Springs
+ * are time-based, so they look identical at 60 Hz (Power Saving) and 120 Hz.
+ * iOS (response, bounce) maps to stiffness = (2π / response)², damping = 1 − bounce.
+ */
 object Motion {
-    /** Finger down: quick and firm. */
-    val press = spring<Float>(dampingRatio = 0.6f, stiffness = 900f)
-    /** Finger up: bouncy return. */
-    val release = spring<Float>(dampingRatio = 0.45f, stiffness = 420f)
+    fun <T> ios(response: Float, bounce: Float, threshold: T? = null) = spring(
+        dampingRatio = 1f - bounce,
+        stiffness = (2f * Math.PI.toFloat() / response).let { it * it },
+        visibilityThreshold = threshold,
+    )
+
+    /** Standard UI moves (0.38 s, no bounce). */
+    val standard = ios<Float>(0.38f, 0f)
+    /** Glass morphs and sheets (0.5 s, bounce 0.25). */
+    val morph = ios<Float>(0.5f, 0.25f)
+    /** Dynamic-Island-style morphs (0.45 s, bounce 0.2). */
+    val island = ios<Float>(0.45f, 0.2f)
+    /** Finger down (0.25 s, bounce 0.15). */
+    val press = ios<Float>(0.25f, 0.15f)
+    /** Finger up: springs back with a little overshoot. */
+    val release = ios<Float>(0.35f, 0.3f)
     /** Glass jelly wobble: underdamped, rings 2-3 times then settles. */
     val wobble = spring<Float>(dampingRatio = 0.26f, stiffness = 520f)
     /** Icons sliding to a new slot. */

@@ -1,0 +1,147 @@
+// Liquid Glass over the wallpaper mirror. One pass per element.
+//
+// The element's shape sits at uPad inside the drawn rect (the margin holds
+// the ambient shadow). Backdrop shaders are mapped so that backdrop px =
+// uOrigin + shape-local px. uMode adds an icon layer on top of the glass:
+//   0 plain glass
+//   1 glass + frosted glyph (clear / tinted icons), glyph = R mask, G height
+//   2 glass + colour art (dark icons, or full icons inside clear glass)
+//   3 opaque art body with a glass rim (default full-colour icons)
+uniform shader sharp;
+uniform shader blurA;
+uniform shader blurB;
+uniform shader glyph;
+uniform shader art;
+
+uniform float2 uSize;
+uniform float2 uPad;
+uniform float2 uOrigin;
+uniform float uRadius;
+uniform float uCornerExp;
+uniform float uDp;
+uniform float uBezel;
+uniform float uRefract;
+uniform float uMagnify;
+uniform float uDispersion;
+uniform float uFrost;
+uniform float uBlurMix;
+uniform float uSaturation;
+uniform float uLift;
+uniform float4 uTint;
+uniform float uAdaptive;
+uniform float2 uLight;
+uniform float uSpecular;
+uniform float uEdgeDark;
+uniform float uOutline;
+uniform float uPress;
+uniform float2 uTouch;
+uniform float uSag;
+uniform float4 uShadow;
+
+uniform float uMode;
+uniform float uGlyphScale;
+uniform float uGlyphInset;
+uniform float4 uGlyphColor;
+
+float shapeAt(float2 p, float2 hs) {
+    if (uSag > 0.0) {
+        float tx = clamp(1.0 - (p.x / hs.x) * (p.x / hs.x), 0.0, 1.0);
+        float wy = clamp(-p.y / hs.y, 0.0, 1.0);
+        p.y -= uSag * tx * wy;
+    }
+    return sdShape(p, hs, uRadius, uCornerExp);
+}
+
+half4 main(float2 xy) {
+    float2 hs = uSize * 0.5;
+    float2 p = xy - uPad - hs;
+    float d = shapeAt(p, hs);
+
+    // Soft ambient shadow under the element (outside the shape only).
+    float shadowA = 0.0;
+    if (uShadow.z > 0.0) {
+        float ds = sdShape(p - float2(0.0, uShadow.x), hs, uRadius, uCornerExp);
+        float t = clamp((ds + uShadow.y * 0.25) / (uShadow.y * 1.25), 0.0, 1.0);
+        shadowA = uShadow.z * (1.0 - t) * (1.0 - t);
+    }
+    float cov = clamp(0.5 - d, 0.0, 1.0);
+    if (cov <= 0.0) {
+        return half4(0.0, 0.0, 0.0, half(shadowA));
+    }
+
+    // Outward surface normal from the distance field.
+    float e = 0.75;
+    float2 g = float2(shapeAt(p + float2(e, 0.0), hs) - shapeAt(p - float2(e, 0.0), hs),
+                      shapeAt(p + float2(0.0, e), hs) - shapeAt(p - float2(0.0, e), hs));
+    float2 n = g / max(length(g), 0.0001);
+    float inward = max(-d, 0.0);
+    float bend = bezelBend(inward, uBezel);
+    float2 disp = n * (bend * uRefract * (1.0 + uPress * 0.3));
+    float2 center = uOrigin + hs;
+    float3 c;
+
+    if (uMode > 2.5) {
+        // Full-colour icon is the body; its own rim is bent inward a little.
+        float2 uv = (p * (1.0 - bend * 0.06) + hs) * uGlyphScale;
+        half4 a = art.eval(uv);
+        c = float3(a.rgb) / max(float(a.a), 0.001);
+    } else {
+        float2 base = center + p * (1.0 - uMagnify * (1.0 + uPress)) + disp;
+        float3 s;
+        if (uDispersion > 0.0 && bend > 0.003) {
+            float2 spread = disp * uDispersion;
+            s = float3(float(sharp.eval(base - spread).r), float(sharp.eval(base).g),
+                       float(sharp.eval(base + spread).b));
+        } else {
+            s = float3(sharp.eval(base).rgb);
+        }
+        float3 bl = mix(float3(blurA.eval(base).rgb), float3(blurB.eval(base).rgb), uBlurMix);
+        c = mix(s, bl, uFrost);
+        c = mix(float3(luma(c)), c, uSaturation) + uLift;
+        // Adaptive tint: over a bright backdrop the glass darkens a little
+        // more (dark appearance), so glyphs and labels stay legible.
+        float bg = luma(float3(blurB.eval(center).rgb));
+        float tintA = clamp(uTint.a + uAdaptive * max(bg - 0.5, 0.0), 0.0, 1.0);
+        c = mix(c, uTint.rgb, tintA);
+    }
+
+    // Icon layer.
+    if (uMode > 0.5 && uMode < 2.5) {
+        float2 uv = (p / uGlyphInset + hs) * uGlyphScale;
+        float s1 = 1.2 * uGlyphScale;
+        float gx = float(glyph.eval(uv + float2(s1, 0.0)).g) - float(glyph.eval(uv - float2(s1, 0.0)).g);
+        float gy = float(glyph.eval(uv + float2(0.0, s1)).g) - float(glyph.eval(uv - float2(0.0, s1)).g);
+        float2 gh = float2(gx, gy);
+        float gl = length(gh);
+        float2 gn = gl > 0.0001 ? gh / gl : float2(0.0);
+        float edge = clamp(gl * 3.0, 0.0, 1.0);
+        float lit = max(dot(gn, uLight), 0.0) * edge;
+        float shade = max(-dot(gn, uLight), 0.0) * edge;
+        float m;
+        float3 gc;
+        if (uMode < 1.5) {
+            m = float(glyph.eval(uv).r);
+            gc = mix(c, uGlyphColor.rgb, uGlyphColor.a);
+        } else {
+            half4 a = art.eval(uv);
+            m = float(a.a);
+            gc = float3(a.rgb) / max(m, 0.001);
+        }
+        gc += lit * 0.28 - shade * 0.14;
+        c = mix(c, gc, m);
+    }
+
+    c = rimLight(c, n, inward, uBezel, uLight, uSpecular, uEdgeDark, uDp);
+
+    // Press: the glass lights up from the finger outward.
+    float2 tp = (p + hs - uTouch) / max(min(uSize.x, uSize.y) * 0.6, 1.0);
+    c += uPress * 0.22 * exp(-dot(tp, tp) * 1.6);
+
+    if (uOutline > 0.0) {
+        float o = 1.0 - smoothstep(0.6 * uDp, 1.4 * uDp, inward);
+        c = mix(c, float3(1.0), uOutline * o);
+    }
+
+    c = clamp(c, 0.0, 1.0);
+    return half4(half3(c * cov), half(cov)) + half4(0.0, 0.0, 0.0, half(shadowA * (1.0 - cov)));
+}

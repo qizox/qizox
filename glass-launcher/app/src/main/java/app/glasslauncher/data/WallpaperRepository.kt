@@ -182,6 +182,36 @@ class WallpaperRepository(private val context: Context) {
         }
         return bmp
     }
+
+    /**
+     * Diagnostics test card: a white grid with coloured bands and text.
+     * Straight lines make refraction obvious (they must bend only at rims).
+     * Never saved; it replaces the wallpaper only while the toggle is on.
+     */
+    suspend fun testGrid(): Wallpaper = withContext(Dispatchers.Default) {
+        val (w, h) = screenSize()
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawColor(0xFF1C2030.toInt())
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val step = w / 20f
+        p.strokeWidth = max(2f, w / 360f)
+        p.color = 0xFFFFFFFF.toInt()
+        var x = 0f
+        while (x <= w) { c.drawLine(x, 0f, x, h.toFloat(), p); x += step }
+        var y = 0f
+        while (y <= h) { c.drawLine(0f, y, w.toFloat(), y, p); y += step }
+        val bands = intArrayOf(0xFFFF453A.toInt(), 0xFF30D158.toInt(), 0xFF0A84FF.toInt(), 0xFFFF9F0A.toInt())
+        for ((i, col) in bands.withIndex()) {
+            p.color = col
+            val top = h * (0.12f + i * 0.22f)
+            c.drawRect(0f, top, w.toFloat(), top + step * 0.6f, p)
+        }
+        p.color = 0xFFFFFFFF.toInt()
+        p.textSize = w / 14f
+        for (i in 0 until 6) c.drawText("Glass test card", w * 0.08f, h * (0.08f + i * 0.17f), p)
+        Wallpaper(bmp, makeQuarter(bmp))
+    }
 }
 
 /** Separable box blur, three passes (close to Gaussian). Runs on the 1/4-size copy only. */

@@ -1,5 +1,6 @@
 package app.glasslauncher.ui
 
+import android.app.Activity
 import android.app.role.RoleManager
 import android.content.Intent
 import android.provider.Settings
@@ -8,11 +9,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -34,15 +38,24 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.glasslauncher.data.AppInfo
-import app.glasslauncher.data.GlassIntensity
+import app.glasslauncher.data.Appearance
+import app.glasslauncher.data.Follow
 import app.glasslauncher.data.MAX_DOCK
+import app.glasslauncher.data.SwipeDownAction
 import app.glasslauncher.glass.GlassBackdrop
 import app.glasslauncher.glass.GlassEnv
+import app.glasslauncher.glass.GlassLight
 import app.glasslauncher.glass.GlassMode
-import app.glasslauncher.glass.GlassParams
+import app.glasslauncher.glass.GlassShaders
+import app.glasslauncher.glass.GlassTokens
 import app.glasslauncher.glass.LocalGlass
+import app.glasslauncher.glass.TiltLightEffect
+import app.glasslauncher.ui.design.LocalPalette
+import app.glasslauncher.ui.design.Palette
+import app.glasslauncher.ui.design.Type
 import kotlin.math.roundToInt
 
 @Composable
@@ -51,11 +64,14 @@ fun LauncherRoot(vm: LauncherViewModel) {
     val layout = vm.layout.collectAsStateWithLifecycle().value
     val apps = vm.apps.collectAsStateWithLifecycle().value
     val wallpaper by vm.wallpaper.collectAsStateWithLifecycle()
-    val glassSource by vm.glassSource.collectAsStateWithLifecycle()
+    val pyramid by vm.pyramid.collectAsStateWithLifecycle()
     val wallpaperBusy by vm.wallpaperBusy.collectAsStateWithLifecycle()
     val settingsOpen by vm.settingsOpen.collectAsStateWithLifecycle()
     val powerSave by rememberPowerSaveMode()
     val isDefaultHome by rememberIsDefaultHome()
+    val systemA11y by rememberSystemA11y()
+    val screenRadius by rememberScreenCornerRadius()
+    val systemDark = isSystemInDarkTheme()
 
     val context = LocalContext.current
     val view = LocalView.current
@@ -67,29 +83,35 @@ fun LauncherRoot(vm: LauncherViewModel) {
     val sheet = remember { SheetState(scope) }
     var editMode by remember { mutableStateOf(false) }
     var capacity by remember { mutableIntStateOf(Int.MAX_VALUE) }
+    var searchPending by remember { mutableStateOf(false) }
+    val menus = remember { MenuController(scope) }
 
     val settingsAnim = remember { Animatable(0f) }
     LaunchedEffect(settingsOpen) {
         if (settingsOpen) {
             focus.clearFocus()
+            menus.dismissNow()
             if (sheet.isVisible) sheet.close()
         }
-        settingsAnim.animateTo(if (settingsOpen) 1f else 0f, Motion.sheet)
+        settingsAnim.animateTo(if (settingsOpen) 1f else 0f, Motion.morph)
     }
     val settingsVisible by remember { derivedStateOf { settingsAnim.value > 0.001f } }
     val drawerVisible by remember { derivedStateOf { sheet.isVisible } }
+    val drawerMostlyOpen by remember { derivedStateOf { sheet.progress > 0.5f } }
 
     LaunchedEffect(vm) {
         vm.events.collect { e ->
             when (e) {
                 // Home pressed while already home: fold everything away, like iOS.
                 HomeEvent.HomePressed -> {
+                    menus.dismissNow()
                     editMode = false
                     focus.clearFocus()
                     if (sheet.isVisible) sheet.close()
                 }
                 // Left for another app: reset instantly so we come back to home.
                 HomeEvent.Stopped -> {
+                    menus.dismissNow()
                     editMode = false
                     focus.clearFocus()
                     sheet.snapClosed()
@@ -100,8 +122,9 @@ fun LauncherRoot(vm: LauncherViewModel) {
 
     // Back on the bare home screen does nothing (a launcher must never finish).
     BackHandler(enabled = true) {}
-    BackHandler(enabled = settingsOpen || drawerVisible || editMode) {
+    BackHandler(enabled = settingsOpen || drawerVisible || editMode || menus.request != null) {
         when {
+            menus.request != null -> menus.dismiss()
             settingsOpen -> vm.closeSettings()
             drawerVisible -> sheet.close()
             else -> editMode = false
@@ -129,23 +152,57 @@ fun LauncherRoot(vm: LauncherViewModel) {
         Unit
     }
 
-    // Glass environment. Battery Saver drops to the static frosted look.
-    val intensity = settings?.intensity ?: GlassIntensity.HIGH
+    // ---- Glass environment: a pure function of settings, backdrop and accessibility. ----
+    val dark = when (settings?.appearance ?: Appearance.AUTO) {
+        Appearance.AUTO -> systemDark
+        Appearance.DARK -> true
+        Appearance.LIGHT -> false
+    }
+    fun Follow.resolve(system: Boolean) = when (this) {
+        Follow.SYSTEM -> system
+        Follow.ON -> true
+        Follow.OFF -> false
+    }
+    val reduceTransparency = (settings?.reduceTransparency ?: Follow.SYSTEM).resolve(systemA11y.first)
+    val increaseContrast = (settings?.increaseContrast ?: Follow.SYSTEM).resolve(systemA11y.second)
+    val look = settings?.glassLook ?: GlassTokens.Default.look
+    val tokens = remember(look, dark, reduceTransparency, increaseContrast) {
+        GlassTokens.derive(look, dark, reduceTransparency, increaseContrast)
+    }
+    // Power Saving never changes the look. The only exception is an opt-in
+    // Diagnostics switch for people who want the old trade-off.
     val mode = when {
-        intensity == GlassIntensity.OFF -> GlassMode.PLAIN
-        powerSave -> GlassMode.FROSTED
+        !GlassShaders.glassAvailable -> GlassMode.FALLBACK
+        settings?.reduceInPowerSaving == true && powerSave -> GlassMode.FALLBACK
         else -> GlassMode.SHADER
     }
-    val backdrop = remember(glassSource, wallpaper, rootSize) {
-        val src = glassSource
-        if (src != null && rootSize.width > 0 && rootSize.height > 0) {
-            GlassBackdrop(src, wallpaper?.asAndroidBitmap(), rootSize)
+    val light = remember { GlassLight() }
+    TiltLightEffect(
+        light = light,
+        enabled = settings?.motionHighlights == true && !reduceTransparency,
+        powerSave = powerSave,
+    )
+    val backdrop = remember(wallpaper, pyramid, rootSize, density.density) {
+        val w = wallpaper
+        val p = pyramid
+        if (w != null && p != null && rootSize.width > 0 && rootSize.height > 0) {
+            GlassBackdrop(w.asAndroidBitmap(), p, rootSize, density.density)
         } else {
             null
         }
     }
-    val env = remember(backdrop, mode, intensity, density.density) {
-        GlassEnv(backdrop, mode, GlassParams.of(intensity), density.density)
+    val env = remember(backdrop, tokens, mode, density.density, light) {
+        GlassEnv(backdrop, tokens, density.density, light, mode)
+    }
+    val palette = if (dark) Palette.Dark else Palette.Light
+
+    // Status bar icons follow the wallpaper luminance at the top (or the sheet's appearance).
+    val overlay = settingsOpen || drawerMostlyOpen
+    val lightIcons = if (overlay) !dark else (pyramid?.topLuma ?: 0f) < 0.62f
+    SideEffect {
+        (view.context as? Activity)?.window?.let { w ->
+            WindowCompat.getInsetsController(w, view).isAppearanceLightStatusBars = !lightIcons
+        }
     }
 
     val appMap = remember(apps) { apps.orEmpty().associateBy { it.key } }
@@ -155,8 +212,18 @@ fun LauncherRoot(vm: LauncherViewModel) {
         )
         vm.launch(app, view, bounds)
     }
+    val openSearch = {
+        sheet.open()
+        searchPending = true
+        Unit
+    }
 
-    CompositionLocalProvider(LocalGlass provides env, LocalIcons provides vm.icons) {
+    CompositionLocalProvider(
+        LocalGlass provides env,
+        LocalIcons provides vm.icons,
+        LocalPalette provides palette,
+        LocalTextStyle provides Type.body.copy(color = palette.label),
+    ) {
         Box(
             Modifier
                 .fillMaxSize()
@@ -174,16 +241,24 @@ fun LauncherRoot(vm: LauncherViewModel) {
                     layout = layout,
                     settings = settings,
                     sheet = sheet,
+                    menus = menus,
                     overlayProgress = { settingsAnim.value },
                     editMode = editMode,
                     onEditModeChange = { editMode = it },
                     showDefaultBanner = !isDefaultHome,
+                    screenRadius = screenRadius,
                     onSetDefault = setDefault,
                     onLaunch = launch,
                     onSaveLayout = vm::saveLayout,
                     onOpenSettings = vm::openSettings,
                     onPickWallpaper = launchPicker,
-                    onExpandNotifications = vm::expandNotifications,
+                    onSwipeDown = {
+                        if (settings.swipeDown == SwipeDownAction.SEARCH) openSearch() else vm.expandNotifications()
+                    },
+                    onOpenSearch = openSearch,
+                    onAppInfo = vm::openAppInfo,
+                    onUninstall = vm::uninstall,
+                    loadShortcuts = vm::shortcuts,
                     onCapacity = { capacity = it },
                 )
 
@@ -193,7 +268,11 @@ fun LauncherRoot(vm: LauncherViewModel) {
                     AppDrawer(
                         apps = apps,
                         sheet = sheet,
-                        iconStyle = settings.iconStyle,
+                        settings = settings,
+                        screenRadius = screenRadius,
+                        menus = menus,
+                        focusSearch = searchPending,
+                        onSearchFocused = { searchPending = false },
                         homeKeys = homeSet,
                         dockKeys = dockSet,
                         dockFull = layout.dock.count { it in appMap } >= MAX_DOCK,
@@ -204,6 +283,7 @@ fun LauncherRoot(vm: LauncherViewModel) {
                         onAddDock = { app -> if (!vm.addToDock(app)) vm.toast("The dock holds $MAX_DOCK apps") },
                         onAppInfo = vm::openAppInfo,
                         onUninstall = vm::uninstall,
+                        loadShortcuts = vm::shortcuts,
                         onOpenSettings = vm::openSettings,
                     )
                 }
@@ -213,10 +293,17 @@ fun LauncherRoot(vm: LauncherViewModel) {
                         progress = { settingsAnim.value },
                         settings = settings,
                         wallpaper = wallpaper,
+                        pyramid = pyramid,
                         wallpaperBusy = wallpaperBusy,
                         powerSave = powerSave,
                         glassMode = mode,
+                        tokens = tokens,
+                        systemA11y = systemA11y,
+                        screenRadius = screenRadius,
                         isDefaultHome = isDefaultHome,
+                        sampleApp = remember(layout, appMap) {
+                            (layout.dock + layout.home).firstNotNullOfOrNull { appMap[it] }
+                        },
                         onChange = vm::updateSettings,
                         onPickWallpaper = launchPicker,
                         onResetWallpaper = vm::resetWallpaper,
@@ -230,13 +317,18 @@ fun LauncherRoot(vm: LauncherViewModel) {
                     )
                 }
             }
+
+            GlassMenuHost(menus)
+
+            if (settings?.alignmentDebug == true) AlignmentOverlay(wallpaper)
         }
     }
 }
 
 /**
  * The launcher's own wallpaper. Drawn once into its own display list and
- * never invalidated unless the image itself changes.
+ * never invalidated unless the image itself changes. It is the very bitmap
+ * the glass samples, so glass and background can never drift apart.
  */
 @Composable
 private fun WallpaperLayer(image: ImageBitmap?) {
@@ -254,6 +346,24 @@ private fun WallpaperLayer(image: ImageBitmap?) {
                         filterQuality = FilterQuality.Low,
                     )
                 }
+            }
+    )
+}
+
+/** Diagnostics: the glass's backdrop mirror at 50% over everything, to check alignment by eye. */
+@Composable
+private fun AlignmentOverlay(image: ImageBitmap?) {
+    if (image == null) return
+    Box(
+        Modifier
+            .fillMaxSize()
+            .drawBehind {
+                drawImage(
+                    image = image,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                    alpha = 0.5f,
+                )
             }
     )
 }

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
+import android.content.pm.ShortcutInfo
+import android.graphics.drawable.Drawable
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
@@ -131,6 +133,41 @@ class AppRepository(private val context: Context) {
         true
     } catch (e: Exception) {
         Log.w("AppRepository", "launch failed for ${app.key}", e)
+        false
+    }
+
+    /**
+     * The app's shortcuts for the long-press menu (manifest + dynamic, top 4 by
+     * rank). Only the default launcher may read them; otherwise empty.
+     */
+    fun shortcuts(app: AppInfo): List<ShortcutInfo> = try {
+        if (!launcherApps.hasShortcutHostPermission()) {
+            emptyList()
+        } else {
+            val q = LauncherApps.ShortcutQuery()
+                .setPackage(app.packageName)
+                .setActivity(app.component)
+                .setQueryFlags(
+                    LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST or LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC,
+                )
+            launcherApps.getShortcuts(q, app.user).orEmpty()
+                .filter { it.isEnabled }
+                .sortedWith(compareBy({ !it.isDeclaredInManifest }, { it.rank }))
+                .take(4)
+        }
+    } catch (e: Exception) {
+        Log.w("AppRepository", "shortcuts failed for ${app.key}", e)
+        emptyList()
+    }
+
+    fun shortcutIcon(s: ShortcutInfo, dpi: Int): Drawable? =
+        runCatching { launcherApps.getShortcutIconDrawable(s, dpi) }.getOrNull()
+
+    fun startShortcut(s: ShortcutInfo, bounds: Rect?): Boolean = try {
+        launcherApps.startShortcut(s, bounds, null)
+        true
+    } catch (e: Exception) {
+        Log.w("AppRepository", "shortcut failed", e)
         false
     }
 

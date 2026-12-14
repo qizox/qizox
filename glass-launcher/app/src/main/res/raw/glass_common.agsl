@@ -1,0 +1,51 @@
+// Shared by every glass shader; prepended at load time.
+// All coordinates are float pixels (half precision bands above ~2048 px).
+
+// Rounded box with superellipse corners. n = 2 is a circular corner; n ~ 4
+// gives the continuous-curvature corner Apple uses. Negative inside.
+float sdShape(float2 p, float2 hs, float r, float n) {
+    float2 q = abs(p) - hs + float2(r);
+    float2 c = max(q, float2(0.0)) / max(r, 0.001);
+    float s = pow(c.x, n) + pow(c.y, n);
+    float len = s > 0.0 ? pow(s, 1.0 / n) * r : 0.0;
+    return min(max(q.x, q.y), 0.0) + len - r;
+}
+
+// Polynomial smooth minimum: two shapes closer than k merge like droplets.
+float smin(float a, float b, float k) {
+    if (k <= 0.0) {
+        return min(a, b);
+    }
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float luma(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Bezel profile: a quarter-circle edge. 0 on the flat top, 1 at the rim;
+// almost flat inside and very steep at the edge, like a real glass lens.
+float bezelBend(float inward, float bezel) {
+    float k = 1.0 - clamp(inward / max(bezel, 0.001), 0.0, 1.0);
+    return 1.0 - sqrt(max(1.0 - k * k, 0.0));
+}
+
+// Rim lighting (iOS 27): a crisp specular line just inside the edge, bright
+// where the rim faces the light and a dimmer glint opposite, a soft sheen
+// near the lit edge, and a thin darker boundary outside the line.
+// `light` is the direction light travels (top-left light => (0.6, 0.8)).
+float3 rimLight(float3 c, float2 n, float inward, float bezel, float2 light,
+                float specular, float edgeDark, float dp) {
+    float facing = dot(n, -light);
+    float lit = max(facing, 0.0);
+    float back = max(-facing, 0.0);
+    float x = (inward - 0.85 * dp) / (0.7 * dp);
+    float line = exp(-x * x);
+    float soft = exp(-inward / max(bezel * 0.5, 1.0));
+    float spec = line * (0.22 + 0.9 * lit * lit + 0.38 * back * back) + soft * lit * 0.12;
+    c += specular * spec;
+    float dark = exp(-inward / (0.45 * dp));
+    c *= 1.0 - edgeDark * dark * (1.0 - lit * 0.6);
+    return c;
+}

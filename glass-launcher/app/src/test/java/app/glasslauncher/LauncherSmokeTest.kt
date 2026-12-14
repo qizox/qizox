@@ -12,7 +12,12 @@ import android.os.UserHandle
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -46,7 +51,7 @@ class LauncherSmokeTest {
     /** Wallpaper decode/blur runs on real background threads; wait for it in real time. */
     private fun awaitWallpaper() {
         val end = System.currentTimeMillis() + 30_000
-        while (System.currentTimeMillis() < end && (vm.wallpaper.value == null || vm.glassSource.value == null)) {
+        while (System.currentTimeMillis() < end && (vm.wallpaper.value == null || vm.pyramid.value == null)) {
             Thread.sleep(50)
             shadowOf(android.os.Looper.getMainLooper()).idle()
         }
@@ -87,21 +92,59 @@ class LauncherSmokeTest {
         rule.runOnUiThread { vm.openSettings() }
         rule.mainClock.advanceTimeBy(1500)
         shot("4_settings")
-        rule.onNodeWithText("Low").performClick()
-        rule.onNodeWithText("5").performClick()
-        rule.mainClock.advanceTimeBy(1000)
-        rule.onNodeWithText("Done").performClick()
+        rule.onAllNodesWithText("5")[0].performScrollTo().performClick()
+        rule.mainClock.advanceTimeBy(800)
+        shot("4b_settings_scrolled")
+        rule.onNodeWithText("Diagnostics").performScrollTo().performClick()
+        rule.mainClock.advanceTimeBy(1200)
+        shot("4c_diagnostics")
+        rule.onNodeWithContentDescription("Back").performClick()
+        rule.mainClock.advanceTimeBy(1200)
+        rule.onNodeWithText("Glass Lab").performScrollTo().performClick()
+        rule.mainClock.advanceTimeBy(1200)
+        shot("4d_glass_lab")
+        rule.onAllNodesWithContentDescription("Done").onLast().performClick()
         rule.mainClock.advanceTimeBy(1500)
-        shot("5_home_5cols_low")
+        shot("5_home_5cols")
     }
 
     @Test
-    fun editModeByLongPressOnIcon() {
+    fun contextMenuAndEditMode() {
         awaitWallpaper()
         rule.onNodeWithText("Clock").performTouchInput { longClick(center.copy(y = center.y - 60f)) }
+        // Shortcuts load on a background thread before the menu opens.
+        repeat(20) {
+            Thread.sleep(25)
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            rule.mainClock.advanceTimeBy(50)
+        }
+        shot("6_context_menu")
+        rule.onNodeWithText("Edit Home Screen").performClick()
         rule.mainClock.autoAdvance = false
-        rule.mainClock.advanceTimeBy(700)
-        shot("6_edit_mode", idle = false)
+        rule.mainClock.advanceTimeBy(900)
+        shot("7_edit_mode", idle = false)
+    }
+
+    @Test
+    fun glassRangeOnTestGrid() {
+        rule.runOnUiThread { vm.updateSettings { it.copy(testGrid = true, glassLook = 0f) } }
+        awaitWallpaper()
+        for (look in listOf(0f, 0.45f, 1f)) {
+            rule.runOnUiThread { vm.updateSettings { it.copy(testGrid = true, glassLook = look) } }
+            val end = System.currentTimeMillis() + 10_000
+            while (System.currentTimeMillis() < end && vm.settings.value?.glassLook != look) {
+                Thread.sleep(30)
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+            }
+            Thread.sleep(400)
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            rule.mainClock.advanceTimeBy(800)
+            shot("8_grid_look_${(look * 100).toInt()}")
+        }
+        // Settings live in a process-wide DataStore: leave them as found.
+        rule.runOnUiThread { vm.updateSettings { it.copy(testGrid = false, glassLook = 0.45f) } }
+        Thread.sleep(500)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
     }
 }
 

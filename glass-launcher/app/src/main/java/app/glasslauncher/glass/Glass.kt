@@ -2,6 +2,8 @@ package app.glasslauncher.glass
 
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RuntimeShader
@@ -22,156 +24,116 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import app.glasslauncher.data.GlassIntensity
+import app.glasslauncher.data.AppIcon
+import app.glasslauncher.data.IconKind
+import app.glasslauncher.data.IconStyle
+import kotlin.math.min
+import kotlin.math.roundToInt
 
-/** How glass is drawn right now. */
+/** How glass is drawn. Never chosen from battery state unless the user opts in. */
 enum class GlassMode {
-    /** AGSL liquid-glass shader. */
+    /** AGSL Liquid Glass. */
     SHADER,
-    /** Battery Saver (or no shader support): static frosted bitmap, no shader. */
-    FROSTED,
-    /** Glass intensity "Off": plain translucent fill. */
-    PLAIN,
-}
-
-/** Global strength of the effect, from the intensity setting. */
-@Immutable
-data class GlassParams(
-    val refractScale: Float,
-    val magnify: Float,
-    val dispersion: Float,
-    val saturation: Float,
-    val highlight: Float,
-    /** Blur radius applied to the 1/4-resolution frost source, in source pixels. */
-    val blurRadius: Int,
-) {
-    companion object {
-        fun of(intensity: GlassIntensity) = when (intensity) {
-            GlassIntensity.HIGH -> GlassParams(1.0f, 0.08f, 0.35f, 1.25f, 0.6f, 4)
-            GlassIntensity.LOW -> GlassParams(0.55f, 0.04f, 0.12f, 1.12f, 0.42f, 4)
-            GlassIntensity.OFF -> GlassParams(0f, 0f, 0f, 1f, 0f, 4)
-        }
-    }
-}
-
-/**
- * What the glass refracts, mapped into root pixel space. [sharp] is the
- * full-resolution wallpaper (already on the GPU, it is what we draw as the
- * background) and drives the lens; [source] is the 1/4-res blurred copy, used
- * for frost and for the Battery Saver look. Immutable and shared.
- */
-class GlassBackdrop(val source: Bitmap, sharp: Bitmap?, val rootSize: IntSize) {
-    val scaleX = rootSize.width / source.width.toFloat()
-    val scaleY = rootSize.height / source.height.toFloat()
-
-    val frostShader: BitmapShader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-        filterMode = BitmapShader.FILTER_MODE_LINEAR
-        setLocalMatrix(Matrix().apply { setScale(scaleX, scaleY) })
-    }
-
-    val sharpShader: BitmapShader = if (sharp == null) frostShader else
-        BitmapShader(sharp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-            filterMode = BitmapShader.FILTER_MODE_LINEAR
-            setLocalMatrix(Matrix().apply {
-                setScale(rootSize.width / sharp.width.toFloat(), rootSize.height / sharp.height.toFloat())
-            })
-        }
+    /** Shader rejected by the driver (or opted in for Power Saving): frosted bitmap + tint + rim. */
+    FALLBACK,
 }
 
 @Immutable
-data class GlassEnv(
+class GlassEnv(
     val backdrop: GlassBackdrop?,
-    val mode: GlassMode,
-    val params: GlassParams,
+    val tokens: GlassTokens,
     val density: Float,
+    val light: GlassLight,
+    val mode: GlassMode,
 )
 
 val LocalGlass = compositionLocalOf {
-    GlassEnv(null, GlassMode.PLAIN, GlassParams.of(GlassIntensity.OFF), 1f)
+    GlassEnv(null, GlassTokens.Default, 1f, GlassLight(), GlassMode.SHADER)
 }
 
-object GlassTint {
-    val Light = Color(1f, 1f, 1f, 0.07f)
-    val Clear = Color(1f, 1f, 1f, 0.04f)
-    val Dark = Color(0.03f, 0.03f, 0.07f, 0.42f)
-    val Card = Color(0.04f, 0.04f, 0.08f, 0.34f)
-}
-
-/** Shape of the lens of one surface. */
+/** An app icon rendered as part of a glass body. */
 @Immutable
-data class Lens(
-    /** Width of the curved rim. Wider = more dome-like. */
-    val bevel: Dp,
-    /** How far the rim bends the background. */
-    val refract: Dp,
-    /** 0 = crystal clear, 1 = fully frosted (blurred). */
-    val frost: Float,
-) {
-    companion object {
-        val Card = Lens(18.dp, 12.dp, 0.8f)
-        val Dock = Lens(26.dp, 16.dp, 0.25f)
-        val Sheet = Lens(30.dp, 22.dp, 0.85f)
-        fun tile(size: Dp) = Lens(size * 0.42f, size * 0.22f, 0.12f)
-    }
-}
+class IconSpec(val icon: AppIcon, val style: IconStyle, val tint: Int)
 
 private val NoFloat: () -> Float = { 0f }
 private val NoOffset: () -> Offset = { Offset.Unspecified }
 
+/** Extra room around a glass shape for its ambient shadow. */
+fun glassMargin(shadow: Float): Dp = (20f * shadow + 1f).dp
+
 /**
- * A liquid glass panel. The glass is drawn in its own layer with an offscreen
- * compositing strategy, so the GPU renders the shader once into a texture and
- * reuses that texture on every later frame. The shader only runs again when
- * this layer is invalidated: when its size or [origin] changes (it moved),
- * while [press]/[sag] are animating, or when the glass settings change.
- * While idle, nothing is redrawn at all.
+ * A Liquid Glass element. The glass is drawn in its own offscreen layer, so
+ * the GPU renders the shader once into a texture and reuses it until the
+ * layer is invalidated: when [origin] moves, while [press]/[sag] animate, when
+ * the light direction changes or the material changes. Idle = no work.
+ * Every lambda is read during draw only, so motion never recomposes.
  *
- * All the lambdas are read during draw only, so motion never recomposes.
+ * [cornerRadius] is the design radius; corners are continuous (squircle).
  */
 @Composable
 fun GlassSurface(
     modifier: Modifier,
     cornerRadius: Dp,
     origin: () -> Offset,
-    tint: Color = GlassTint.Light,
-    lens: Lens = Lens.Card,
+    style: GlassStyle = GlassStyle.Regular,
+    parent: GlassStyle = GlassStyle.Regular,
+    extraTint: Float = 0f,
+    shadow: Float = 1f,
     press: () -> Float = NoFloat,
     touch: () -> Offset = NoOffset,
     sag: () -> Float = NoFloat,
+    icon: IconSpec? = null,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     val env = LocalGlass.current
     val drawer = remember { GlassDrawer() }
+    val margin = glassMargin(shadow)
     Box(modifier) {
         Spacer(
             Modifier
                 .matchParentSize()
+                .layout { m, c ->
+                    val pad = margin.roundToPx()
+                    val w = c.maxWidth
+                    val h = c.maxHeight
+                    val p = m.measure(Constraints.fixed(w + 2 * pad, h + 2 * pad))
+                    layout(w, h) { p.place(-pad, -pad) }
+                }
                 .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawBehind {
-                    drawer.draw(this, env, origin(), cornerRadius.toPx(), tint, lens, press(), touch(), sag())
+                    drawer.draw(
+                        this, env, margin.toPx(), origin(), cornerRadius.toPx(), style, parent,
+                        extraTint, shadow, press(), touch(), sag(), icon,
+                    )
                 }
         )
         content()
     }
 }
 
-/** For glass that is placed by normal layout (settings cards, banners). */
+/** For glass placed by normal layout (cards, buttons, banners). */
 @Composable
 fun GlassSurfaceAuto(
     modifier: Modifier,
     cornerRadius: Dp,
-    tint: Color = GlassTint.Card,
-    lens: Lens = Lens.Card,
+    style: GlassStyle = GlassStyle.Regular,
+    parent: GlassStyle = GlassStyle.Regular,
+    extraTint: Float = 0f,
+    shadow: Float = 1f,
+    press: () -> Float = NoFloat,
+    touch: () -> Offset = NoOffset,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     var pos by remember { mutableStateOf(Offset.Zero) }
@@ -179,156 +141,215 @@ fun GlassSurfaceAuto(
         modifier = modifier.onGloballyPositioned { pos = it.positionInRoot() },
         cornerRadius = cornerRadius,
         origin = { pos },
-        tint = tint,
-        lens = lens,
+        style = style,
+        parent = parent,
+        extraTint = extraTint,
+        shadow = shadow,
+        press = press,
+        touch = touch,
         content = content,
     )
 }
 
-/**
- * Glossy glass coating drawn over a full-bleed colour icon: rim light,
- * specular glint, sheen. Cached in its own offscreen layer like the glass.
- */
-@Composable
-fun GlassCoat(
-    modifier: Modifier,
-    cornerRadius: Dp,
-    press: () -> Float = NoFloat,
-    touch: () -> Offset = NoOffset,
-) {
-    val env = LocalGlass.current
-    val coat = remember { CoatDrawer() }
-    Spacer(
-        modifier
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawBehind { coat.draw(this, env, cornerRadius.toPx(), press(), touch()) }
-    )
+private val EmptyShader: Shader by lazy {
+    BitmapShader(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888), Shader.TileMode.DECAL, Shader.TileMode.DECAL)
 }
 
-/** Owns the paints and shader of one glass surface; no allocation per frame. */
+/** Owns the paints and shader of one glass element; no allocation per frame. */
 class GlassDrawer {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private var runtime: RuntimeShader? = null
-    private var runtimeTried = false
-    private var frost: BitmapShader? = null
-    private var frostSource: Bitmap? = null
-    private val matrix = Matrix()
-
-    fun draw(
-        scope: DrawScope, env: GlassEnv, origin: Offset, radius: Float, tint: Color,
-        lens: Lens, press: Float, touch: Offset, sag: Float,
-    ) {
-        val w = scope.size.width
-        val h = scope.size.height
-        if (w <= 0f || h <= 0f) return
-        val backdrop = env.backdrop
-        var mode = if (backdrop == null) GlassMode.PLAIN else env.mode
-        if (mode == GlassMode.SHADER) {
-            if (!runtimeTried) {
-                runtimeTried = true
-                runtime = GlassShaders.newGlass()
-            }
-            if (runtime == null) mode = GlassMode.FROSTED
-        }
-        val r = radius.coerceAtMost(minOf(w, h) / 2f)
-        val d = env.density
-        scope.drawIntoCanvas { c ->
-            val canvas = c.nativeCanvas
-            when (mode) {
-                GlassMode.SHADER -> {
-                    val p = env.params
-                    val rs = runtime!!
-                    val t = if (touch.isSpecified) touch else Offset(w / 2f, h / 2f)
-                    rs.setInputShader("sharp", backdrop!!.sharpShader)
-                    rs.setInputShader("frost", backdrop.frostShader)
-                    rs.setFloatUniform("uSize", w, h)
-                    rs.setFloatUniform("uOrigin", origin.x, origin.y)
-                    rs.setFloatUniform("uRadius", r)
-                    rs.setFloatUniform("uBevel", (lens.bevel.value * d).coerceIn(1f, minOf(w, h) / 2f))
-                    rs.setFloatUniform("uRefract", lens.refract.value * d * p.refractScale)
-                    rs.setFloatUniform("uMagnify", p.magnify)
-                    rs.setFloatUniform("uDispersion", p.dispersion)
-                    rs.setFloatUniform("uFrost", lens.frost)
-                    rs.setFloatUniform("uSaturation", p.saturation)
-                    rs.setFloatUniform("uHighlight", p.highlight)
-                    rs.setFloatUniform("uTint", tint.red, tint.green, tint.blue, tint.alpha)
-                    rs.setFloatUniform("uPress", press)
-                    rs.setFloatUniform("uTouch", t.x, t.y)
-                    rs.setFloatUniform("uSag", sag.coerceAtLeast(0f))
-                    paint.shader = rs
-                    canvas.drawRect(0f, 0f, w, h, paint)
-                }
-                GlassMode.FROSTED -> {
-                    val src = backdrop!!.source
-                    if (frostSource !== src) {
-                        frostSource = src
-                        frost = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-                            filterMode = BitmapShader.FILTER_MODE_LINEAR
-                        }
-                    }
-                    matrix.setScale(backdrop.scaleX, backdrop.scaleY)
-                    matrix.postTranslate(-origin.x, -origin.y)
-                    frost!!.setLocalMatrix(matrix)
-                    paint.shader = frost
-                    canvas.drawRoundRect(0f, 0f, w, h, r, r, paint)
-                    tintPaint.color = tint.copy(alpha = (tint.alpha + 0.1f).coerceAtMost(1f)).toArgb()
-                    canvas.drawRoundRect(0f, 0f, w, h, r, r, tintPaint)
-                    drawRim(canvas, strokePaint, w, h, r, d)
-                }
-                GlassMode.PLAIN -> {
-                    tintPaint.color = if (tint.red > 0.5f) {
-                        Color.White.copy(alpha = 0.16f).toArgb()
-                    } else {
-                        tint.copy(alpha = (tint.alpha + 0.2f).coerceAtMost(0.75f)).toArgb()
-                    }
-                    canvas.drawRoundRect(0f, 0f, w, h, r, r, tintPaint)
-                    drawRim(canvas, strokePaint, w, h, r, d)
-                }
-            }
-        }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        // Glyph textures carry the mask in R: draw it as white with alpha = R.
+        colorFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+            0f, 0f, 0f, 0f, 255f,
+            0f, 0f, 0f, 0f, 255f,
+            0f, 0f, 0f, 0f, 255f,
+            0.92f, 0f, 0f, 0f, 0f,
+        )))
     }
-}
-
-class CoatDrawer {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private var runtime: RuntimeShader? = null
     private var tried = false
+    private var glyphShader: Shader? = null
+    private var glyphFor: Bitmap? = null
+    private var artShader: Shader? = null
+    private var artFor: Bitmap? = null
+    private var fallbackShader: BitmapShader? = null
+    private var fallbackFor: Bitmap? = null
+    private val matrix = Matrix()
+    private val path = androidx.compose.ui.graphics.Path()
 
-    fun draw(scope: DrawScope, env: GlassEnv, radius: Float, press: Float, touch: Offset) {
-        val w = scope.size.width
-        val h = scope.size.height
+    fun draw(
+        scope: DrawScope, env: GlassEnv, pad: Float, origin: Offset, designRadius: Float,
+        style: GlassStyle, parent: GlassStyle, extraTint: Float, shadowScale: Float,
+        press: Float, touch: Offset, sag: Float, icon: IconSpec?,
+    ) {
+        val w = scope.size.width - 2 * pad
+        val h = scope.size.height - 2 * pad
         if (w <= 0f || h <= 0f) return
-        val r = radius.coerceAtMost(minOf(w, h) / 2f)
-        if (env.mode == GlassMode.SHADER && !tried) {
+        val backdrop = env.backdrop
+        var shaderOk = env.mode == GlassMode.SHADER && backdrop != null
+        if (shaderOk && !tried) {
             tried = true
-            runtime = GlassShaders.newCoat()
+            runtime = GlassShaders.newGlass()
         }
-        val rs = runtime
+        if (runtime == null) shaderOk = false
+        val corner = continuousCorner(designRadius, w, h)
+        val m = env.tokens.material(style, parent)
+        val d = env.density
+        val light = env.light.direction
+
+        // Icon styles adjust tint and glyph colour.
+        var tintColor = m.tintColor
+        var tintAmount = (m.tintAmount + extraTint).coerceIn(0f, 1f)
+        var glyphColor = Color(1f, 1f, 1f, 0.88f)
+        var mode = 0f
+        if (icon != null) {
+            when (icon.icon.kind) {
+                IconKind.GLYPH -> mode = 1f
+                IconKind.ART_IN_GLASS -> mode = 2f
+                IconKind.FULL -> mode = 3f
+            }
+            when (icon.style) {
+                IconStyle.TINTED -> {
+                    val t = Color(icon.tint)
+                    tintColor = Color(t.red * 0.32f, t.green * 0.32f, t.blue * 0.32f)
+                    tintAmount = maxOf(tintAmount, 0.5f)
+                    glyphColor = Color(
+                        t.red + (1f - t.red) * 0.45f, t.green + (1f - t.green) * 0.45f,
+                        t.blue + (1f - t.blue) * 0.45f, 0.95f,
+                    )
+                }
+                IconStyle.DARK -> {
+                    tintColor = Color(0.05f, 0.05f, 0.06f)
+                    tintAmount = maxOf(tintAmount, 0.72f)
+                }
+                else -> Unit
+            }
+        }
+
         scope.drawIntoCanvas { c ->
             val canvas = c.nativeCanvas
-            if (env.mode == GlassMode.SHADER && rs != null) {
+            if (shaderOk) {
+                val rs = runtime!!
+                val b = backdrop!!
+                val bezel = (0.14f * min(w, h)).coerceIn(6f * d, 22f * d).coerceAtMost(min(w, h) / 2f)
+                val blurMix = ((m.blurDp - b.sigmaSmallDp) / (b.sigmaLargeDp - b.sigmaSmallDp)).coerceIn(0f, 1f)
+                val frost = m.frost * (m.blurDp / b.sigmaSmallDp).coerceAtMost(1f)
+                val sk = (min(w, h) / (80f * d)).coerceIn(0.45f, 1f) * shadowScale
                 val t = if (touch.isSpecified) touch else Offset(w / 2f, h / 2f)
+                rs.setInputShader("sharp", b.sharpShader)
+                rs.setInputShader("blurA", b.smallShader)
+                rs.setInputShader("blurB", b.largeShader)
+                rs.setInputShader("glyph", glyphShaderFor(icon?.icon?.glyph))
+                rs.setInputShader("art", artShaderFor(icon?.icon?.art))
                 rs.setFloatUniform("uSize", w, h)
-                rs.setFloatUniform("uRadius", r)
-                rs.setFloatUniform("uHighlight", (env.params.highlight / 0.6f).coerceIn(0.4f, 1f))
+                rs.setFloatUniform("uPad", pad, pad)
+                rs.setFloatUniform("uOrigin", origin.x, origin.y)
+                rs.setFloatUniform("uRadius", corner.radius)
+                rs.setFloatUniform("uCornerExp", corner.exponent)
+                rs.setFloatUniform("uDp", d)
+                rs.setFloatUniform("uBezel", bezel)
+                rs.setFloatUniform("uRefract", m.refractDp * d)
+                rs.setFloatUniform("uMagnify", m.magnify)
+                rs.setFloatUniform("uDispersion", m.dispersion)
+                rs.setFloatUniform("uFrost", frost)
+                rs.setFloatUniform("uBlurMix", blurMix)
+                rs.setFloatUniform("uSaturation", m.saturation)
+                rs.setFloatUniform("uLift", m.lift)
+                rs.setFloatUniform("uTint", tintColor.red, tintColor.green, tintColor.blue, tintAmount)
+                rs.setFloatUniform("uAdaptive", m.adaptive)
+                rs.setFloatUniform("uLight", light.x, light.y)
+                rs.setFloatUniform("uSpecular", m.specular)
+                rs.setFloatUniform("uEdgeDark", m.edgeDark)
+                rs.setFloatUniform("uOutline", m.outline)
                 rs.setFloatUniform("uPress", press)
                 rs.setFloatUniform("uTouch", t.x, t.y)
+                rs.setFloatUniform("uSag", sag.coerceAtLeast(0f))
+                rs.setFloatUniform(
+                    "uShadow", m.shadowYDp * d * sk, m.shadowBlurDp * d * sk,
+                    if (shadowScale > 0f) m.shadowAlpha else 0f, 0f,
+                )
+                rs.setFloatUniform("uMode", mode)
+                rs.setFloatUniform("uGlyphScale", (icon?.icon?.size ?: 1) / w)
+                rs.setFloatUniform("uGlyphInset", icon?.icon?.inset ?: 1f)
+                rs.setFloatUniform("uGlyphColor", glyphColor.red, glyphColor.green, glyphColor.blue, glyphColor.alpha)
                 paint.shader = rs
-                canvas.drawRect(0f, 0f, w, h, paint)
+                canvas.drawRect(0f, 0f, scope.size.width, scope.size.height, paint)
             } else {
-                drawRim(canvas, strokePaint, w, h, r, env.density)
+                drawFallback(canvas, env, backdrop, pad, w, h, origin, corner, tintColor, tintAmount, icon)
             }
         }
     }
+
+    private fun glyphShaderFor(b: Bitmap?): Shader {
+        if (b == null) return EmptyShader
+        if (glyphFor !== b) {
+            glyphFor = b
+            glyphShader = BitmapShader(b, Shader.TileMode.DECAL, Shader.TileMode.DECAL).apply {
+                filterMode = BitmapShader.FILTER_MODE_LINEAR
+            }
+        }
+        return glyphShader!!
+    }
+
+    private fun artShaderFor(b: Bitmap?): Shader {
+        if (b == null) return EmptyShader
+        if (artFor !== b) {
+            artFor = b
+            artShader = BitmapShader(b, Shader.TileMode.DECAL, Shader.TileMode.DECAL).apply {
+                filterMode = BitmapShader.FILTER_MODE_LINEAR
+            }
+        }
+        return artShader!!
+    }
+
+    private fun drawFallback(
+        canvas: android.graphics.Canvas, env: GlassEnv, backdrop: GlassBackdrop?, pad: Float,
+        w: Float, h: Float, origin: Offset, corner: Corner, tintColor: Color, tintAmount: Float, icon: IconSpec?,
+    ) {
+        val p = continuousPath(w, h, corner, path).asAndroidPath()
+        canvas.save()
+        canvas.translate(pad, pad)
+        val kind = icon?.icon?.kind
+        if (kind == IconKind.FULL) {
+            canvas.clipPath(p)
+            icon.icon.art?.let { canvas.drawBitmap(it, null, android.graphics.RectF(0f, 0f, w, h), bitmapPaint) }
+        } else {
+            if (backdrop != null) {
+                val src = backdrop.largeBitmap
+                if (fallbackFor !== src) {
+                    fallbackFor = src
+                    fallbackShader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                        filterMode = BitmapShader.FILTER_MODE_LINEAR
+                    }
+                }
+                fallbackShader!!.setLocalMatrix(backdrop.largeMatrixAt(matrix, origin.x, origin.y))
+                fillPaint.shader = fallbackShader
+                canvas.drawPath(p, fillPaint)
+                fillPaint.shader = null
+            }
+            fillPaint.color = tintColor.copy(alpha = (tintAmount + 0.1f).coerceAtMost(0.95f)).toArgb()
+            canvas.drawPath(p, fillPaint)
+            if (icon != null) {
+                val inset = icon.icon.inset
+                val iw = w * inset
+                val ih = h * inset
+                val dst = android.graphics.RectF((w - iw) / 2f, (h - ih) / 2f, (w + iw) / 2f, (h + ih) / 2f)
+                when (kind) {
+                    IconKind.GLYPH -> icon.icon.glyph?.let { canvas.drawBitmap(it, null, dst, glyphPaint) }
+                    else -> icon.icon.art?.let { canvas.drawBitmap(it, null, dst, bitmapPaint) }
+                }
+            }
+        }
+        strokePaint.strokeWidth = env.density.coerceAtLeast(1f)
+        strokePaint.color = Color.White.copy(alpha = 0.28f).toArgb()
+        canvas.drawPath(p, strokePaint)
+        canvas.restore()
+    }
 }
 
-private fun drawRim(canvas: android.graphics.Canvas, paint: Paint, w: Float, h: Float, r: Float, density: Float) {
-    val sw = density.coerceAtLeast(1f)
-    paint.strokeWidth = sw
-    paint.color = Color.White.copy(alpha = 0.3f).toArgb()
-    val inset = sw / 2f
-    canvas.drawRoundRect(inset, inset, w - inset, h - inset, r - inset, r - inset, paint)
-}
+/** Pixel size helper for callers that place glass with an offset. */
+fun Dp.px(density: Float) = (value * density).roundToInt()

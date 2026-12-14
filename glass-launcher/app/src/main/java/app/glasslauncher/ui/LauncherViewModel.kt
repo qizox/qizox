@@ -11,15 +11,15 @@ import android.view.View
 import android.widget.Toast
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.glasslauncher.data.AppInfo
-import app.glasslauncher.data.BoxBlur
 import app.glasslauncher.data.HomeLayout
 import app.glasslauncher.data.LauncherSettings
 import app.glasslauncher.data.MAX_DOCK
 import app.glasslauncher.data.Wallpaper
-import app.glasslauncher.glass.GlassParams
+import app.glasslauncher.glass.BlurPyramid
 import app.glasslauncher.glassApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,16 +29,19 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class HomeEvent { HomePressed, Stopped }
+
+/** One app shortcut, ready for the glass context menu. */
+class AppShortcut(val label: String, val icon: ImageBitmap?, val start: (Rect?) -> Unit)
 
 class LauncherViewModel(application: Application) : AndroidViewModel(application) {
     private val g = application.glassApp
@@ -52,17 +55,16 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     val layout: StateFlow<HomeLayout?> =
         g.settings.layout.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val quarter = MutableStateFlow<Bitmap?>(null)
     private val _display = MutableStateFlow<ImageBitmap?>(null)
     val wallpaper: StateFlow<ImageBitmap?> = _display.asStateFlow()
 
-    /** Blurred 1/4-res glass source. Recomputed only when the wallpaper or intensity changes. */
-    val glassSource: StateFlow<Bitmap?> = combine(
-        quarter,
-        settings.filterNotNull().map { it.intensity }.distinctUntilChanged(),
-    ) { q, intensity -> q?.let { BoxBlur.blur(it, GlassParams.of(intensity).blurRadius) } }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    /**
+     * Blur pyramid of the current wallpaper: built once per wallpaper change,
+     * never per frame and never per setting (the Clear <-> Tinted slider only
+     * changes how the levels are mixed in the shader).
+     */
+    private val _pyramid = MutableStateFlow<BlurPyramid?>(null)
+    val pyramid: StateFlow<BlurPyramid?> = _pyramid.asStateFlow()
 
     private val _wallpaperBusy = MutableStateFlow(false)
     val wallpaperBusy: StateFlow<Boolean> = _wallpaperBusy.asStateFlow()
@@ -75,18 +77,22 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch {
-            runCatching { publish(g.wallpapers.load()) }
-                .onFailure { Log.e("LauncherVM", "wallpaper load failed", it) }
+            // The Diagnostics test card temporarily replaces the wallpaper.
+            settings.filterNotNull().map { it.testGrid }.distinctUntilChanged().collectLatest { grid ->
+                runCatching { publish(if (grid) g.wallpapers.testGrid() else g.wallpapers.load()) }
+                    .onFailure { Log.e("LauncherVM", "wallpaper load failed", it) }
+            }
         }
         viewModelScope.launch { seedDefaultLayoutIfNeeded() }
     }
 
-    private fun publish(w: Wallpaper) {
+    private suspend fun publish(w: Wallpaper) {
+        val pyramid = withContext(Dispatchers.Default) { BlurPyramid(w.quarter) }
         // Keep the big screen-size image in GPU memory only.
         val hw = w.display.copy(Bitmap.Config.HARDWARE, false)
         _display.value = (hw ?: w.display).asImageBitmap()
         if (hw != null) w.display.recycle()
-        quarter.value = w.quarter
+        _pyramid.value = pyramid
     }
 
     fun openSettings() { _settingsOpen.value = true }
@@ -135,7 +141,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         _wallpaperBusy.value = true
         viewModelScope.launch {
             runCatching { g.wallpapers.import(uri, settings.value?.lockScreenToo == true) }
-                .onSuccess(::publish)
+                .onSuccess { publish(it) }
                 .onFailure {
                     Log.e("LauncherVM", "wallpaper import failed", it)
                     toast("Couldn't open that image")
@@ -148,7 +154,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         if (_wallpaperBusy.value) return
         _wallpaperBusy.value = true
         viewModelScope.launch {
-            runCatching { g.wallpapers.resetToDefault() }.onSuccess(::publish)
+            runCatching { g.wallpapers.resetToDefault() }.onSuccess { publish(it) }
             _wallpaperBusy.value = false
         }
     }
@@ -158,6 +164,22 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openAppInfo(app: AppInfo) = g.apps.openAppInfo(app)
+
+    /** Long-press menu shortcuts, loaded off the main thread. */
+    suspend fun shortcuts(app: AppInfo): List<AppShortcut> = withContext(Dispatchers.IO) {
+        val res = getApplication<Application>().resources
+        val dpi = res.displayMetrics.densityDpi
+        val px = (22 * res.displayMetrics.density).toInt()
+        g.apps.shortcuts(app).map { s ->
+            AppShortcut(
+                label = (s.shortLabel ?: s.longLabel ?: "").toString(),
+                icon = g.apps.shortcutIcon(s, dpi)?.let { d ->
+                    runCatching { d.toBitmap(px, px).asImageBitmap() }.getOrNull()
+                },
+                start = { bounds -> if (!g.apps.startShortcut(s, bounds)) toast("Can't open that shortcut") },
+            )
+        }
+    }
 
     fun uninstall(app: AppInfo) {
         runCatching {
